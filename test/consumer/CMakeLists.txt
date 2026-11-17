@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.28)
+project(vdsp_consumer LANGUAGES CXX)
+find_package(vdsp CONFIG REQUIRED)
+add_executable(consumer main.cpp)
+target_link_libraries(consumer PRIVATE vdsp::vdsp)
+if(NOT MSVC)
+    target_compile_options(consumer PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()

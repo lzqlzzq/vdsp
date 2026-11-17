@@ -1,0 +1,8 @@
+@PACKAGE_INIT@
+set(vdsp_COMPILATION "AOT")
+set(vdsp_GPU_BACKENDS "@VDSP_GPU_BACKENDS@")
+set(vdsp_AOT_TARGETS "@VDSP_AOT_TARGETS@")
+set(vdsp_CMAKE_TARGET "@Halide_CMAKE_TARGET@")
+set(vdsp_CUDA_CAPABILITY "@VDSP_CUDA_CAPABILITY@")
+include("${CMAKE_CURRENT_LIST_DIR}/vdspTargets.cmake")
+check_required_components(vdsp)

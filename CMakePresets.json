@@ -20,7 +20,9 @@
       },
       "vendor": {
         "microsoft.com/VisualStudioSettings/CMake/1.0": {
-          "hostOS": [ "macOS" ],
+          "hostOS": [
+            "macOS"
+          ],
           "intelliSenseMode": "macos-clang-arm64",
           "enableClangTidyCodeAnalysis": true
         }
@@ -38,39 +40,10 @@
       },
       "vendor": {
         "microsoft.com/VisualStudioSettings/CMake/1.0": {
-          "hostOS": [ "macOS" ],
+          "hostOS": [
+            "macOS"
+          ],
           "intelliSenseMode": "macos-clang-x64",
-          "enableClangTidyCodeAnalysis": true
-        }
-      }
-    },
-    {
-      "name": "windows-default",
-      "hidden": true,
-      "generator": "Ninja",
-      "cacheVariables": {
-        "VCPKG_TARGET_TRIPLET": "x64-windows"
-      },
-      "vendor": {
-        "microsoft.com/VisualStudioSettings/CMake/1.0": {
-          "hostOS": [ "Windows" ],
-          "intelliSenseMode": "windows-msvc-x64",
-          "enableClangTidyCodeAnalysis": true
-        }
-      }
-    },
-    {
-      "name": "windows-arm64-default",
-      "hidden": true,
-      "generator": "Ninja",
-      "cacheVariables": {
-        "CMAKE_SYSTEM_PROCESSOR": "ARM64",
-        "VCPKG_TARGET_TRIPLET": "arm64-windows"
-      },
-      "vendor": {
-        "microsoft.com/VisualStudioSettings/CMake/1.0": {
-          "hostOS": [ "Windows" ],
-          "intelliSenseMode": "windows-msvc-arm64",
           "enableClangTidyCodeAnalysis": true
         }
       }
@@ -90,7 +63,9 @@
       },
       "vendor": {
         "microsoft.com/VisualStudioSettings/CMake/1.0": {
-          "hostOS": [ "Linux" ],
+          "hostOS": [
+            "Linux"
+          ],
           "intelliSenseMode": "linux-clang-x64",
           "enableClangTidyCodeAnalysis": true
         }
@@ -111,49 +86,24 @@
       },
       "vendor": {
         "microsoft.com/VisualStudioSettings/CMake/1.0": {
-          "hostOS": [ "Linux" ],
+          "hostOS": [
+            "Linux"
+          ],
           "intelliSenseMode": "linux-clang-arm64",
           "enableClangTidyCodeAnalysis": true
         }
       }
     },
     {
-      "name": "windows-x64-debug",
-      "inherits": "windows-default",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug"
-      },
-      "binaryDir": "${sourceDir}/build/windows-x64-debug"
-    },
-    {
-      "name": "windows-x64-release",
-      "inherits": "windows-default",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
-      },
-      "binaryDir": "${sourceDir}/build/windows-x64-release"
-    },
-    {
-      "name": "windows-arm64-debug",
-      "inherits": "windows-arm64-default",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug"
-      },
-      "binaryDir": "${sourceDir}/build/windows-arm64-debug"
-    },
-    {
-      "name": "windows-arm64-release",
-      "inherits": "windows-arm64-default",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
-      },
-      "binaryDir": "${sourceDir}/build/windows-arm64-release"
-    },
-    {
       "name": "osx-arm64-debug",
       "inherits": "osx-default",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug"
+        "CMAKE_BUILD_TYPE": "Debug",
+        "VDSP_COMPILATION": "AOT",
+        "BUILD_TESTING": "ON",
+        "VDSP_BUILD_EXAMPLES": "ON",
+        "VDSP_BUILD_BENCHMARKS": "ON",
+        "VDSP_BUILD_EXPERIMENTS": "ON"
       },
       "binaryDir": "${sourceDir}/build/osx-arm64-debug"
     },
@@ -161,7 +111,12 @@
       "name": "osx-arm64-release",
       "inherits": "osx-default",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
+        "CMAKE_BUILD_TYPE": "Release",
+        "VDSP_COMPILATION": "AOT",
+        "BUILD_TESTING": "ON",
+        "VDSP_BUILD_EXAMPLES": "ON",
+        "VDSP_BUILD_BENCHMARKS": "ON",
+        "VDSP_BUILD_EXPERIMENTS": "ON"
       },
       "binaryDir": "${sourceDir}/build/osx-arm64-release"
     },
@@ -169,7 +124,12 @@
       "name": "osx-x64-debug",
       "inherits": "osx-x64-default",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug"
+        "CMAKE_BUILD_TYPE": "Debug",
+        "VDSP_COMPILATION": "AOT",
+        "BUILD_TESTING": "ON",
+        "VDSP_BUILD_EXAMPLES": "ON",
+        "VDSP_BUILD_BENCHMARKS": "ON",
+        "VDSP_BUILD_EXPERIMENTS": "ON"
       },
       "binaryDir": "${sourceDir}/build/osx-x64-debug"
     },
@@ -177,7 +137,12 @@
       "name": "osx-x64-release",
       "inherits": "osx-x64-default",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
+        "CMAKE_BUILD_TYPE": "Release",
+        "VDSP_COMPILATION": "AOT",
+        "BUILD_TESTING": "ON",
+        "VDSP_BUILD_EXAMPLES": "ON",
+        "VDSP_BUILD_BENCHMARKS": "ON",
+        "VDSP_BUILD_EXPERIMENTS": "ON"
       },
       "binaryDir": "${sourceDir}/build/osx-x64-release"
     },
@@ -185,7 +150,12 @@
       "name": "linux-x64-debug",
       "inherits": "linux-default",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug"
+        "CMAKE_BUILD_TYPE": "Debug",
+        "VDSP_COMPILATION": "AOT",
+        "BUILD_TESTING": "ON",
+        "VDSP_BUILD_EXAMPLES": "ON",
+        "VDSP_BUILD_BENCHMARKS": "ON",
+        "VDSP_BUILD_EXPERIMENTS": "ON"
       },
       "binaryDir": "${sourceDir}/build/linux-x64-debug"
     },
@@ -193,7 +163,12 @@
       "name": "linux-x64-release",
       "inherits": "linux-default",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
+        "CMAKE_BUILD_TYPE": "Release",
+        "VDSP_COMPILATION": "AOT",
+        "BUILD_TESTING": "ON",
+        "VDSP_BUILD_EXAMPLES": "ON",
+        "VDSP_BUILD_BENCHMARKS": "ON",
+        "VDSP_BUILD_EXPERIMENTS": "ON"
       },
       "binaryDir": "${sourceDir}/build/linux-x64-release"
     },
@@ -201,7 +176,12 @@
       "name": "linux-arm64-debug",
       "inherits": "linux-arm64-default",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug"
+        "CMAKE_BUILD_TYPE": "Debug",
+        "VDSP_COMPILATION": "AOT",
+        "BUILD_TESTING": "ON",
+        "VDSP_BUILD_EXAMPLES": "ON",
+        "VDSP_BUILD_BENCHMARKS": "ON",
+        "VDSP_BUILD_EXPERIMENTS": "ON"
       },
       "binaryDir": "${sourceDir}/build/linux-arm64-debug"
     },
@@ -209,28 +189,81 @@
       "name": "linux-arm64-release",
       "inherits": "linux-arm64-default",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
+        "CMAKE_BUILD_TYPE": "Release",
+        "VDSP_COMPILATION": "AOT",
+        "BUILD_TESTING": "ON",
+        "VDSP_BUILD_EXAMPLES": "ON",
+        "VDSP_BUILD_BENCHMARKS": "ON",
+        "VDSP_BUILD_EXPERIMENTS": "ON"
       },
       "binaryDir": "${sourceDir}/build/linux-arm64-release"
+    },
+    {
+      "name": "osx-arm64-jit-debug",
+      "inherits": "osx-arm64-debug",
+      "binaryDir": "${sourceDir}/build/osx-arm64-jit-debug",
+      "cacheVariables": {
+        "VDSP_COMPILATION": "JIT"
+      }
+    },
+    {
+      "name": "osx-arm64-jit-release",
+      "inherits": "osx-arm64-release",
+      "binaryDir": "${sourceDir}/build/osx-arm64-jit-release",
+      "cacheVariables": {
+        "VDSP_COMPILATION": "JIT"
+      }
+    },
+    {
+      "name": "osx-x64-jit-debug",
+      "inherits": "osx-x64-debug",
+      "binaryDir": "${sourceDir}/build/osx-x64-jit-debug",
+      "cacheVariables": {
+        "VDSP_COMPILATION": "JIT"
+      }
+    },
+    {
+      "name": "osx-x64-jit-release",
+      "inherits": "osx-x64-release",
+      "binaryDir": "${sourceDir}/build/osx-x64-jit-release",
+      "cacheVariables": {
+        "VDSP_COMPILATION": "JIT"
+      }
+    },
+    {
+      "name": "linux-x64-jit-debug",
+      "inherits": "linux-x64-debug",
+      "binaryDir": "${sourceDir}/build/linux-x64-jit-debug",
+      "cacheVariables": {
+        "VDSP_COMPILATION": "JIT"
+      }
+    },
+    {
+      "name": "linux-x64-jit-release",
+      "inherits": "linux-x64-release",
+      "binaryDir": "${sourceDir}/build/linux-x64-jit-release",
+      "cacheVariables": {
+        "VDSP_COMPILATION": "JIT"
+      }
+    },
+    {
+      "name": "linux-arm64-jit-debug",
+      "inherits": "linux-arm64-debug",
+      "binaryDir": "${sourceDir}/build/linux-arm64-jit-debug",
+      "cacheVariables": {
+        "VDSP_COMPILATION": "JIT"
+      }
+    },
+    {
+      "name": "linux-arm64-jit-release",
+      "inherits": "linux-arm64-release",
+      "binaryDir": "${sourceDir}/build/linux-arm64-jit-release",
+      "cacheVariables": {
+        "VDSP_COMPILATION": "JIT"
+      }
     }
   ],
   "buildPresets": [
-    {
-      "name": "windows-x64-debug",
-      "configurePreset": "windows-x64-debug"
-    },
-    {
-      "name": "windows-x64-release",
-      "configurePreset": "windows-x64-release"
-    },
-    {
-      "name": "windows-arm64-debug",
-      "configurePreset": "windows-arm64-debug"
-    },
-    {
-      "name": "windows-arm64-release",
-      "configurePreset": "windows-arm64-release"
-    },
     {
       "name": "linux-x64-debug",
       "configurePreset": "linux-x64-debug"
@@ -262,6 +295,38 @@
     {
       "name": "osx-x64-release",
       "configurePreset": "osx-x64-release"
+    },
+    {
+      "name": "osx-arm64-jit-debug",
+      "configurePreset": "osx-arm64-jit-debug"
+    },
+    {
+      "name": "osx-arm64-jit-release",
+      "configurePreset": "osx-arm64-jit-release"
+    },
+    {
+      "name": "osx-x64-jit-debug",
+      "configurePreset": "osx-x64-jit-debug"
+    },
+    {
+      "name": "osx-x64-jit-release",
+      "configurePreset": "osx-x64-jit-release"
+    },
+    {
+      "name": "linux-x64-jit-debug",
+      "configurePreset": "linux-x64-jit-debug"
+    },
+    {
+      "name": "linux-x64-jit-release",
+      "configurePreset": "linux-x64-jit-release"
+    },
+    {
+      "name": "linux-arm64-jit-debug",
+      "configurePreset": "linux-arm64-jit-debug"
+    },
+    {
+      "name": "linux-arm64-jit-release",
+      "configurePreset": "linux-arm64-jit-release"
     }
   ]
 }
