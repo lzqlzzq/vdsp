@@ -57,6 +57,7 @@ if(NOT MSVC)
 endif()
 include(cmake/VdspOperators.cmake)
 add_subdirectory(src/biquad)
+add_subdirectory(src/utils)
 
 if(BUILD_TESTING)
     find_package(Threads REQUIRED)
