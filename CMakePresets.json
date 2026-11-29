@@ -103,7 +103,7 @@
         "BUILD_TESTING": "ON",
         "VDSP_BUILD_EXAMPLES": "ON",
         "VDSP_BUILD_BENCHMARKS": "ON",
-        "VDSP_BUILD_EXPERIMENTS": "ON"
+        "VDSP_BUILD_EXPERIMENTS": "OFF"
       },
       "binaryDir": "${sourceDir}/build/osx-arm64-debug"
     },
@@ -116,7 +116,7 @@
         "BUILD_TESTING": "ON",
         "VDSP_BUILD_EXAMPLES": "ON",
         "VDSP_BUILD_BENCHMARKS": "ON",
-        "VDSP_BUILD_EXPERIMENTS": "ON"
+        "VDSP_BUILD_EXPERIMENTS": "OFF"
       },
       "binaryDir": "${sourceDir}/build/osx-arm64-release"
     },
@@ -129,7 +129,7 @@
         "BUILD_TESTING": "ON",
         "VDSP_BUILD_EXAMPLES": "ON",
         "VDSP_BUILD_BENCHMARKS": "ON",
-        "VDSP_BUILD_EXPERIMENTS": "ON"
+        "VDSP_BUILD_EXPERIMENTS": "OFF"
       },
       "binaryDir": "${sourceDir}/build/osx-x64-debug"
     },
@@ -142,7 +142,7 @@
         "BUILD_TESTING": "ON",
         "VDSP_BUILD_EXAMPLES": "ON",
         "VDSP_BUILD_BENCHMARKS": "ON",
-        "VDSP_BUILD_EXPERIMENTS": "ON"
+        "VDSP_BUILD_EXPERIMENTS": "OFF"
       },
       "binaryDir": "${sourceDir}/build/osx-x64-release"
     },
@@ -155,7 +155,7 @@
         "BUILD_TESTING": "ON",
         "VDSP_BUILD_EXAMPLES": "ON",
         "VDSP_BUILD_BENCHMARKS": "ON",
-        "VDSP_BUILD_EXPERIMENTS": "ON"
+        "VDSP_BUILD_EXPERIMENTS": "OFF"
       },
       "binaryDir": "${sourceDir}/build/linux-x64-debug"
     },
@@ -168,7 +168,7 @@
         "BUILD_TESTING": "ON",
         "VDSP_BUILD_EXAMPLES": "ON",
         "VDSP_BUILD_BENCHMARKS": "ON",
-        "VDSP_BUILD_EXPERIMENTS": "ON"
+        "VDSP_BUILD_EXPERIMENTS": "OFF"
       },
       "binaryDir": "${sourceDir}/build/linux-x64-release"
     },
@@ -181,7 +181,7 @@
         "BUILD_TESTING": "ON",
         "VDSP_BUILD_EXAMPLES": "ON",
         "VDSP_BUILD_BENCHMARKS": "ON",
-        "VDSP_BUILD_EXPERIMENTS": "ON"
+        "VDSP_BUILD_EXPERIMENTS": "OFF"
       },
       "binaryDir": "${sourceDir}/build/linux-arm64-debug"
     },
@@ -194,7 +194,7 @@
         "BUILD_TESTING": "ON",
         "VDSP_BUILD_EXAMPLES": "ON",
         "VDSP_BUILD_BENCHMARKS": "ON",
-        "VDSP_BUILD_EXPERIMENTS": "ON"
+        "VDSP_BUILD_EXPERIMENTS": "OFF"
       },
       "binaryDir": "${sourceDir}/build/linux-arm64-release"
     },
