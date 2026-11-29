@@ -1,5 +1,7 @@
 #include <vdsp/biquad.hpp>
+#include <vdsp/sinc_fixed_rate.hpp>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 
 static_assert(!vdsp::BiquadSample<int>);
@@ -15,5 +17,15 @@ int main() {
     vdsp::biquad_(x, cut, 48000, 0.707, 8, vdsp::LowPass);
     if (x.data() != data) return 1;
     for (int i = 0; i < 19; ++i) if (x(i) != y(i)) return 1;
+
+    const auto rate = vdsp::sinc_resample_fixed_rate(x, 1, 1, 4, 8, 4);
+    Halide::Runtime::Buffer<std::int32_t> starts(2), lengths(2);
+    starts(0) = 4;
+    starts(1) = 8;
+    lengths.fill(4);
+    const auto batch = vdsp::sinc_resample_fixed_rate_varlen(x, 1, 1, starts, lengths, 4);
+    if (rate.width() != 8 || batch.width() != 8) return 1;
+    for (int i = 0; i < 8; ++i) if (rate(i) != x(4 + i) || batch(i) != rate(i)) return 1;
+
     std::puts("installed runtime-only consumer passed");
 }
