@@ -1,0 +1,5 @@
+add_executable(biquad_bench bench.cpp)
+target_link_libraries(biquad_bench PRIVATE vdsp::vdsp)
+add_executable(biquad_stages stages.cpp)
+target_link_libraries(biquad_stages PRIVATE vdsp::vdsp Halide::Halide)
+target_include_directories(biquad_stages PRIVATE ${PROJECT_SOURCE_DIR}/src)

@@ -6,6 +6,7 @@
 #include "biquad/pipeline.hpp"
 #else
 #include "biquad_kernels.hpp"
+extern "C" void vdsp_rt_error(void *, const char *);
 #endif
 #include <atomic>
 #include <cstdio>
@@ -22,8 +23,25 @@ int main() {
 #endif
     std::vector<std::thread> threads;
     for (int worker = 0; worker < 4; ++worker) {
-        threads.emplace_back([&] {
+        threads.emplace_back([&, worker] {
             try {
+                const auto marker = "device call " + std::to_string(worker);
+                bool device_error = false;
+                try {
+                    vdsp::runtime::invoke_device("copy_test", vdsp::Backend::Cpu, [&](void *context) {
+#if VDSP_USE_JIT
+                        auto *ctx = static_cast<Halide::JITUserContext *>(context);
+                        ctx->handlers.custom_error(ctx, marker.c_str());
+#else
+                        vdsp_rt_error(context, marker.c_str());
+#endif
+                        return -1;
+                    });
+                } catch (const std::runtime_error &error) {
+                    device_error = std::string(error.what()).find(marker) != std::string::npos;
+                }
+                if (!device_error) ++failures;
+                vdsp::runtime::invoke_device("copy_test", vdsp::Backend::Cpu, [](void *) { return 0; });
                 Halide::Runtime::Buffer<float> x(8), cut(8), wrongOutput(1);
                 Halide::Runtime::Buffer<int32_t> start(2), len(2), unused(1);
                 Halide::Runtime::Buffer<uint8_t> reset(2);

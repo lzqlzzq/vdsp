@@ -1,0 +1,2 @@
+vdsp_add_operator(sinc_variable_rate)
+vdsp_add_variant(sinc_variable_rate grid CPU_TYPES float32 float64 GPU_TYPES float32)
