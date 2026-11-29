@@ -1,2 +1,0 @@
-add_executable(sinc_variable_rate_example_cpu cpu.cpp)
-target_link_libraries(sinc_variable_rate_example_cpu PRIVATE vdsp::vdsp)

@@ -1,10 +1,9 @@
-// End-to-end comparison of the constant-rate fast path (sinc_resample_fixed_rate)
-// with the grid-driven path (sinc_resample_variable_rate) on the same positions.
+// End-to-end benchmarks for fixed-rate resampling. Compare one varlen call
+// with a sequence of single-block calls at the same rate.
 //
 //   ./sinc_fixed_rate_bench          CPU float/double
 //   ./sinc_fixed_rate_bench --gpu    every GPU backend included in the build
 
-#include "vdsp/sinc_variable_rate.hpp"
 #include "vdsp/sinc_fixed_rate.hpp"
 
 #include <algorithm>
@@ -57,13 +56,7 @@ void run(const Case &c, vdsp::Backend backend) {
     for (auto &v : x) {
         v = static_cast<T>(dist(rng));
     }
-    std::vector<double> grid(static_cast<std::size_t>(c.outputs));
-    for (int o = 0; o < c.outputs; ++o) {
-        grid[static_cast<std::size_t>(o)] =
-            start + static_cast<double>(o) * c.num / c.den;
-    }
     auto xb = toBuffer(x);
-    auto gb = toBuffer(grid);
     if (backend != vdsp::Backend::Cpu) {
         if (xb.copy_to_device(vdsp::device_interface(backend))) {
             std::printf("upload failed\n");
@@ -75,12 +68,6 @@ void run(const Case &c, vdsp::Backend backend) {
     {
         auto warm = vdsp::sinc_resample_fixed_rate(xb, c.num, c.den, start, m, c.half, backend);
     }
-    {
-        auto warm = vdsp::sinc_resample_variable_rate(xb, gb, c.half, backend);
-    }
-    const double grid_ms = bestMs([&] {
-        auto y = vdsp::sinc_resample_variable_rate(xb, gb, c.half, backend);
-    }, reps);
     const double rate_ms = bestMs([&] {
         auto y = vdsp::sinc_resample_fixed_rate(xb, c.num, c.den, start, m, c.half, backend);
     }, reps);
@@ -88,10 +75,9 @@ void run(const Case &c, vdsp::Backend backend) {
                                backend == vdsp::Backend::Metal  ? "metal" :
                                backend == vdsp::Backend::Cuda   ? "cuda" :
                                                                   "opencl";
-    std::printf("%-10s %-4s %-6s taps=%4d M=%7d  grid %7.2f ms  rate %7.2f ms  "
-                "speedup %5.2fx  (%6.1f Ms/s)\n",
+    std::printf("%-10s %-4s %-6s taps=%4d M=%7d  %7.3f ms  (%6.1f Ms/s)\n",
                 c.name, sizeof(T) == 8 ? "f64" : "f32", backend_name, 2 * c.half + 1,
-                c.outputs, grid_ms, rate_ms, grid_ms / rate_ms,
+                c.outputs, rate_ms,
                 c.outputs / (rate_ms * 1e3));
 }
 template<typename T>

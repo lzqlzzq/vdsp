@@ -1,2 +1,1 @@
 add_subdirectory(biquad)
-add_subdirectory(sinc_variable_rate)

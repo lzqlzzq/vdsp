@@ -1,12 +1,15 @@
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <HalideBuffer.h>
 #include "vdsp/backend.hpp"
-#include "vdsp/sample.hpp"
 
 namespace vdsp {
+template<typename T>
+concept SincSample = std::same_as<T, float> || std::same_as<T, double>;
+
 // Constant-rate band-limited resampling (fast path for a rational rate).
 //
 // Output o is at input position
@@ -22,11 +25,9 @@ namespace vdsp {
 //
 // `num/den` is the input-step per output (num < den upsamples, num > den
 // downsamples); it is reduced internally, so e.g. 48000/44100 may be passed
-// as 48000/44100 or 160/147.  kaiser is the same symmetric Kaiser window as
-// sinc_resample_variable_rate, beta = clamp(0.15*taps - 0.5, 3, 14.5).  The phase table is
-// exact: there is no interpolation in the phase dimension, so the accuracy is
-// the Kaiser window bound (for the common rates this is the same or better
-// than the grid+Farrow path's implementation error).
+// as 48000/44100 or 160/147.  The symmetric Kaiser window uses
+// beta = clamp(0.15*taps - 0.5, 3, 14.5).  The phase table evaluates every
+// rational phase directly.  The Kaiser window limits accuracy.
 //
 // start is the integer input index of output 0 (phase 0).  A fractional start
 // is expressed by the caller through a shift/padding; every window must fit
@@ -35,8 +36,7 @@ namespace vdsp {
 //
 // Constraints: num, den > 0; den <= 4096 and den * taps <= 4,000,000 (the
 // table is built and cached on the host); (den-1)*num and the largest index
-// must fit int32.  Larger denominators or an arbitrary/variable position
-// table use sinc_resample_variable_rate (grid) instead; this function never falls back.
+// must fit int32.
 //
 // CPU: float and double.  GPU: float only; double on a GPU backend is
 // rejected.  Allocating only, stateless, and safe for independent concurrent
