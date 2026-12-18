@@ -1,8 +1,9 @@
 # Working on vdsp
 
 vdsp is a portable C++20 DSP library built on Halide. See the [build and
-installation guide](README.md), the [biquad contract](docs/operators/biquad.md)
-and the [sinc resampling contract](docs/operators/sinc_resample.md).
+installation guide](README.md), the [biquad contract](docs/operators/biquad.md),
+the [sinc resampling contract](docs/operators/sinc_resample.md) and the
+[operator orchestration workflow](.agents/skills/vdsp-operator-workflow/SKILL.md).
 
 ## Architecture
 
