@@ -36,6 +36,7 @@
         "CMAKE_SYSTEM_PROCESSOR": "x86_64",
         "CMAKE_OSX_ARCHITECTURES": "x86_64",
         "CMAKE_OSX_SYSROOT": "macosx",
+        "VDSP_AOT_TARGETS": "x86-64-osx-avx-avx2-fma;x86-64-osx",
         "VCPKG_TARGET_TRIPLET": "x64-osx"
       },
       "vendor": {
@@ -55,6 +56,7 @@
       "cacheVariables": {
         "CMAKE_SYSTEM_NAME": "Linux",
         "CMAKE_SYSTEM_PROCESSOR": "x86_64",
+        "VDSP_AOT_TARGETS": "x86-64-linux-avx-avx2-fma;x86-64-linux",
         "VCPKG_TARGET_TRIPLET": "x64-linux-llvm",
         "CMAKE_C_COMPILER": "clang",
         "CMAKE_CXX_COMPILER": "clang++",

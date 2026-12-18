@@ -1,9 +1,11 @@
 #include <vdsp/biquad.hpp>
-#include <vdsp/sinc_fixed_rate.hpp>
+#include <vdsp/sinc_resample.hpp>
 #include <vdsp/varlen.hpp>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <utility>
+#include <vector>
 
 static_assert(!vdsp::BiquadSample<int>);
 static_assert(!vdsp::SincSample<int>);
@@ -35,26 +37,45 @@ int main() {
     if (x.data() != data) return 1;
     for (int i = 0; i < 19; ++i) if (x(i) != y(i)) return 1;
 
-    auto rate = vdsp::sinc_resample_fixed_rate(x, 1, 1, 4, 8, 4);
-    Halide::Runtime::Buffer<std::int32_t> starts(2), lengths(2);
-    starts(0) = 4;
-    starts(1) = 8;
-    lengths.fill(4);
-    const auto batch = vdsp::sinc_resample_fixed_rate_varlen(x, 1, 1, starts, lengths, 4);
-    if (rate.width() != 8 || batch.width() != 8) return 1;
-    for (int i = 0; i < 8; ++i) if (rate(i) != x(4 + i) || batch(i) != rate(i)) return 1;
+    auto rate = vdsp::sinc_resample(x, 1.0, 9);
+    if (vdsp::sinc_resample_output_length(19, 2.0) != 38 ||
+        vdsp::sinc_resample_input_length(20, 2.0) != 10) return 1;
+    const std::vector<std::size_t> starts{0, 9};
+    const auto batch = vdsp::sinc_resample_varlen(x, 1.0, 9, starts);
+    const auto fixed = vdsp::sinc_resample_varlen(x, 2.0, 8, vdsp::ClampPad, starts);
+    if (rate.width() != 19 || batch.second != starts || batch.first.width() != 19 ||
+        fixed.first.width() != 38 || fixed.second != std::vector<std::size_t>{0, 18}) return 1;
+    for (int i = 0; i < 19; ++i) {
+        if (rate(i) != x(i) || batch.first(i) != x(i) || fixed.first(2 * i) != x(i)) return 1;
+    }
+
+    Halide::Runtime::Buffer<double> vrRatios(19);
+    vrRatios.fill(2.0);
+    if (vdsp::sinc_resample_output_length(vrRatios) != 38 ||
+        vdsp::sinc_resample_input_length(vrRatios, 20) != 10) return 1;
+    const auto vrSingle = vdsp::sinc_resample(x, vrRatios, 8, vdsp::ReflectPad);
+    if (vrSingle.width() != 38) return 1;
+    for (int i = 0; i < 19; ++i) if (vrSingle(2 * i) != x(i)) return 1;
+    auto [vrBatch, vrIdx] = vdsp::sinc_resample_varlen(
+        x, vrRatios, 8, vdsp::CircularPad, {0, 9});
+    const auto vrDefault = vdsp::sinc_resample_varlen(x, vrRatios, 8, starts);
+    if (vrDefault.second != vrIdx || vrDefault.first.width() != 38) return 1;
+    const auto vrUnpacked = vdsp::unpack_varlen(std::move(vrBatch), vrIdx);
+    if (vrIdx != std::vector<std::size_t>{0, 18} || vrUnpacked.size() != 2 ||
+        vrUnpacked[0].width() != 18 || vrUnpacked[1].width() != 20) return 1;
+    for (int i = 0; i < 10; ++i) if (vrUnpacked[1](2 * i) != x(9 + i)) return 1;
 
     const auto sequences = vdsp::unpack_varlen(rate, {0, 3});
     const auto [packed, indices] = vdsp::pack_varlen(sequences);
-    if (indices != std::vector<std::size_t>{0, 3} || packed.width() != 8) return 1;
-    for (int i = 0; i < 8; ++i) if (packed(i) != rate(i)) return 1;
+    if (indices != std::vector<std::size_t>{0, 3} || packed.width() != 19) return 1;
+    for (int i = 0; i < 19; ++i) if (packed(i) != rate(i)) return 1;
     auto single = vdsp::unpack_varlen(std::move(rate), {0});
     const auto pointer = single[0].data();
     auto moved = vdsp::pack_varlen(std::move(single));
     if (!single.empty() || moved.first.data() != pointer) return 1;
     auto views = vdsp::unpack_varlen(std::move(moved.first), {0, 3});
     if (moved.first.data() || views[0].data() != pointer || views[1].data() != pointer + 3 ||
-        views[1].dim(0).min() != 0 || views[1](4) != x(11)) return 1;
+        views[1].dim(0).min() != 0 || views[1](4) != x(7)) return 1;
 
     std::puts("installed runtime-only consumer passed");
 }

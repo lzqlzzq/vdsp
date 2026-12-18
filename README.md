@@ -1,9 +1,9 @@
 # vdsp
 
 A C++20 DSP library built on Halide. It provides blockwise RBJ biquad filters
-and fixed-rate polyphase sinc resampling. Both operators support CPU float and
-double, GPU float, and variable-length blocks. Biquad also supports in-place
-execution and per-sample cutoff inputs.
+and sinc resampling at fixed or variable rates.
+All operators support CPU float and double, GPU float, and variable-length
+blocks. Biquad also supports in-place execution and per-sample cutoff inputs.
 
 Use AOT for production packages and JIT for development. Both modes expose
 the same API and CMake target. GPU builds also include the CPU variants.
@@ -35,6 +35,13 @@ or `osx-arm64-jit-release` for JIT. Relink consumers when changing modes.
 | `BUILD_TESTING` | Enables CTest by default. |
 | `VDSP_BUILD_EXAMPLES`, `VDSP_BUILD_BENCHMARKS` | Off by default and enabled by the development presets. |
 | `VDSP_BUILD_EXPERIMENTS` | Off in all standard presets. Requires the local experiment directory. |
+
+The x86-64 AOT presets for Linux and macOS generate AVX2+FMA and SSE2
+CPU kernels. The Halide runtime selects a compatible kernel at run time.
+The final target is the SSE2 baseline. Linux host C++ retains
+`-march=x86-64`. Both arm64 presets use the CMake target with NEON.
+Each GPU backend uses only the last CPU target for its host code.
+Without a preset, `VDSP_AOT_TARGETS` defaults to `cmake`.
 
 `backend_enabled()` reports compiled capabilities. GPU tests skip a backend
 that was excluded at build time. A configured backend needs a working device
@@ -72,23 +79,36 @@ Include the operator headers under `<vdsp/…>`. Select the device with
 `vdsp::Backend`. Arbitrary Halide targets are available through internal
 pipelines for experiments.
 
-`sinc_resample_fixed_rate` takes a constant input step `num/den` and uses the
-polyphase fast path. Use `sinc_resample_fixed_rate_varlen` for multiple blocks
-at the same rate. See the [fixed-rate contract](docs/operators/sinc_fixed_rate.md).
+## Sinc resampling
+
+Pass the output/input ratio as a `double` for a fixed rate or as a buffer
+of ratios for a rate that changes at each input. Use
+`sinc_resample_output_length` and `sinc_resample_input_length` to plan
+lengths. Use `sinc_resample_varlen` with packed signals. See the
+[contract and benchmark](docs/operators/sinc_resample.md) and
+[examples](example/sinc_resample/).
+
+Table mode uses a normalized polyphase table for exact compact rational
+rates with at most 4,000,000 table entries. Farrow mode handles all other
+fixed rates and all variable rates. It builds a host grid of centers and
+phases for each call. Changing the tap count preserves the clock.
 
 ```cpp
-#include <vdsp/sinc_fixed_rate.hpp>
+#include <vdsp/sinc_resample.hpp>
 
-Halide::Runtime::Buffer<float> x(48000 + 62);
+Halide::Runtime::Buffer<float> x(48000), ratios(48000);
 x.fill(0.1f);
-// From 48 kHz to 44.1 kHz, advance 160/147 input samples per output sample.
-auto y = vdsp::sinc_resample_fixed_rate(x, 160, 147, 31, 44100, 31);
+for (int i = 0; i < ratios.width(); ++i) {
+    ratios(i) = i < 24000 ? 0.75f : 1.25f;
+}
+auto fixed = vdsp::sinc_resample(x, 44100.0 / 48000, 63);  // 44100 outputs
+auto variable = vdsp::sinc_resample(x, ratios, 64, vdsp::ReflectPad);
+auto [packed, starts] = vdsp::sinc_resample_varlen(x, ratios, 64, {0, 24000});
 ```
 
 ## Varlen utilities
 
-`<vdsp/varlen.hpp>` provides packing and unpacking on the input backend:
-
+`<vdsp/varlen.hpp>` provides packing and unpacking on the input backend.
 The four overloads are explicitly instantiated for `float`, `double`,
 `std::int32_t`, `std::uint32_t`, `std::int64_t`, and `std::uint64_t`.
 The `VarlenSample` concept rejects all other types at compile time.
@@ -141,11 +161,14 @@ invalid layouts/indices, mixed backends, stale copies, and packed lengths above
 
 ## Install and consume
 
-Install an AOT build and compile the independent consumer.
+Install an AOT build and compile the independent consumer. Use a C++ compiler
+with the same ABI as the library, including C++20 constrained template name
+mangling. The Linux x86-64 preset uses Clang.
 
 ```sh
 cmake --install build/linux-x64-release --prefix /tmp/vdsp-install
-cmake -S test/consumer -B /tmp/vdsp-consumer -DCMAKE_PREFIX_PATH=/tmp/vdsp-install
+cmake -S test/consumer -B /tmp/vdsp-consumer -DCMAKE_PREFIX_PATH=/tmp/vdsp-install \
+    -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
 cmake --build /tmp/vdsp-consumer
 /tmp/vdsp-consumer/consumer
 ```
