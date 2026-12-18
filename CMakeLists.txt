@@ -57,7 +57,7 @@ if(NOT MSVC)
 endif()
 include(cmake/VdspOperators.cmake)
 add_subdirectory(src/biquad)
-add_subdirectory(src/sinc_fixed_rate)
+add_subdirectory(src/sinc_resample)
 add_subdirectory(src/utils)
 
 if(BUILD_TESTING)

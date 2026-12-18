@@ -2,7 +2,7 @@
 
 vdsp is a portable C++20 DSP library built on Halide. See the [build and
 installation guide](README.md), the [biquad contract](docs/operators/biquad.md)
-and the [fixed-rate sinc contract](docs/operators/sinc_fixed_rate.md).
+and the [sinc resampling contract](docs/operators/sinc_resample.md).
 
 ## Architecture
 
@@ -49,7 +49,9 @@ and the [fixed-rate sinc contract](docs/operators/sinc_fixed_rate.md).
    single-output invocation only when an operator requires it.
 7. Update affected callers, tests, examples and contracts. Use an independent
    reference or a verifiable mathematical property. Add benchmarks when
-   performance is a delivery requirement.
+   performance is a delivery requirement. Benchmark resampling and comparable
+   DSP operators against SoX (`libsoxr`) for both numerical precision and
+   execution speed.
 
 ## Layout and portability
 
@@ -80,8 +82,8 @@ and the [fixed-rate sinc contract](docs/operators/sinc_fixed_rate.md).
 
 | Change | Required evidence |
 |---|---|
-| Numerical behavior | Check the independent reference in Debug and Release. Run a precision matrix for float, low cutoff or a new topology. |
-| Algorithm or schedule | Run correctness tests and compare Release stage benchmarks before and after the change. |
+| Numerical behavior | Check the independent reference in Debug and Release. Run a precision matrix for float, low cutoff or a new topology. Compare accuracy against SoX (`libsoxr`) where applicable. |
+| Algorithm or schedule | Run correctness tests and compare Release stage benchmarks before and after the change, including speed and accuracy against SoX (`libsoxr`) where applicable. |
 | Backend, runtime or ownership | Exercise AOT and JIT in Debug and Release on CPU and real supported GPUs. Check dirty flags, lifetime, in-place storage, synchronization, error recovery and cache isolation. |
 | Build or package exports | Build affected combinations, install into a fresh prefix and compile the standalone consumer. Check for compiler and source-path dependencies. |
 | Documentation or navigation | Check paths, commands, links and claims against the implementation. |
@@ -90,4 +92,6 @@ Report the configuration exercised, skipped tests and unverified platforms.
 Cross-generation verifies code generation only. A configured GPU requires a
 real device. Distinguish device access restrictions from implementation
 failures. State the device, target, data range, timing boundary and tolerance
-when reporting performance or precision.
+when reporting performance or precision, and record the SoX (`libsoxr`) version,
+quality recipe, engine, control granularity and thread count in comparative
+reports.

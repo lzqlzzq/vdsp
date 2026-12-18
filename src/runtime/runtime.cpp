@@ -16,6 +16,17 @@ void record_error(vdsp::runtime::ErrorContext &error, const char *message) {
 #if VDSP_USE_JIT
 #include "jit.hpp"
 #else
+// Halide multi-target wrappers call the unprefixed feature probe. Route it
+// to the package runtime without exporting a second Halide entry point.
+extern "C" int vdsp_rt_can_use_target_features(int count, const uint64_t *features);
+extern "C"
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+int halide_can_use_target_features(int count, const uint64_t *features) {
+    return vdsp_rt_can_use_target_features(count, features);
+}
+
 extern "C" void vdsp_rt_error(void *context, const char *message) {
     if (!context) return;
     record_error(*static_cast<vdsp::runtime::ErrorContext *>(context), message);
