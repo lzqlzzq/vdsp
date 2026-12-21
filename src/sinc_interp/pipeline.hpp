@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace vdsp::detail::sinc_resample {
+namespace vdsp::detail::sinc_interp {
 
 using namespace Halide;
 
@@ -249,10 +249,10 @@ inline Func buildPipeline(const PipelineInputs &in, Mode mode, bool varlen, Type
                           const Target &target) {
     const bool gpu = target.has_gpu_feature();
     if (sampleType != Float(32) && sampleType != Float(64)) {
-        throw std::invalid_argument("sinc_resample supports float/double only");
+        throw std::invalid_argument("sinc_interp supports float/double only");
     }
     if (gpu && sampleType != Float(32)) {
-        throw std::invalid_argument("GPU sinc_resample supports float only");
+        throw std::invalid_argument("GPU sinc_interp supports float only");
     }
     // The host supplies dense (tap, power, subphase) and (power, subphase) tables.
     const Expr taps = in.weights.dim(0).extent();
@@ -311,4 +311,4 @@ inline Callable compilePipeline(const Target &target, Type sampleType, Mode mode
     return buildPipeline(in, mode, varlen, sampleType, target).compile_to_callable(args, target);
 }
 
-}  // namespace vdsp::detail::sinc_resample
+}  // namespace vdsp::detail::sinc_interp

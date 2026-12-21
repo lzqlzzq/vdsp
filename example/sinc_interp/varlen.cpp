@@ -1,4 +1,4 @@
-#include "vdsp/sinc_resample.hpp"
+#include "vdsp/sinc_interp.hpp"
 #include "vdsp/varlen.hpp"
 
 #include <cmath>
@@ -27,15 +27,15 @@ int main() {
     const auto [xb, indices] = vdsp::pack_varlen(std::move(signals));
     const auto [rb, ratioIndices] = vdsp::pack_varlen(std::move(ratios));
     if (indices != ratioIndices) return 1;
-    auto [fixed, starts] = vdsp::sinc_resample_varlen(xb, 1.5, 63, vdsp::ClampPad, indices);
+    auto [fixed, starts] = vdsp::sinc_interp_varlen(xb, 1.5, 63, vdsp::ClampPad, indices);
     if (starts.size() != indices.size() || fixed.width() != 59400) return 1;
 
-    auto [yb, outIndices] = vdsp::sinc_resample_varlen(xb, rb, 64, indices);
+    auto [yb, outIndices] = vdsp::sinc_interp_varlen(xb, rb, 64, indices);
     const auto unpacked = vdsp::unpack_varlen(std::move(yb), outIndices);
     if (unpacked.size() != 3) {
         return 1;
     }
-    std::printf("sinc_resample varlen: packed_in=%d outs=[%d, %d, %d]\n", xb.width(),
+    std::printf("sinc_interp varlen: packed_in=%d outs=[%d, %d, %d]\n", xb.width(),
                 unpacked[0].width(), unpacked[1].width(), unpacked[2].width());
     return 0;
 }

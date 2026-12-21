@@ -15,7 +15,7 @@
 #include <numeric>
 #include <utility>
 
-namespace vdsp::detail::sinc_resample {
+namespace vdsp::detail::sinc_interp {
 
 constexpr int kSubPhases = 16;
 constexpr int kFarrowOrder = 5;
@@ -123,4 +123,4 @@ template<typename T> FarrowBuffers<T> cachedFarrowBuffers(int taps) {
     return lru.front().second;
 }
 
-}  // namespace vdsp::detail::sinc_resample
+}  // namespace vdsp::detail::sinc_interp

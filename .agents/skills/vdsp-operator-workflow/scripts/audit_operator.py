@@ -110,7 +110,7 @@ def check_stmt_simd_loops(stmt_path: pathlib.Path) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--operator", required=True, help="Operator short name, e.g. sinc_resample or biquad")
+    parser.add_argument("--operator", required=True, help="Operator short name, e.g. sinc_interp or biquad")
     parser.add_argument("--generator-bin", required=True, type=pathlib.Path, help="Compiled <operator>_generator executable")
     parser.add_argument("--out-dir", required=True, type=pathlib.Path, help="Output directory for cross-codegen artifacts and report")
     parser.add_argument(

@@ -18,7 +18,7 @@ enum SincPadding { ZeroPad, ClampPad, ReflectPad, CircularPad };
 // Rates are output samples per input sample. Pass dense zero-based 1D buffers.
 // The signal must be current on the selected backend and ratios on the host.
 template<SincSample T>
-Halide::Runtime::Buffer<T> sinc_resample(
+Halide::Runtime::Buffer<T> sinc_interp(
     const Halide::Runtime::Buffer<T> &x,
     double ratio,
     std::size_t taps,
@@ -26,7 +26,7 @@ Halide::Runtime::Buffer<T> sinc_resample(
     Backend backend = Backend::Cpu);
 
 template<SincSample T>
-Halide::Runtime::Buffer<T> sinc_resample(
+Halide::Runtime::Buffer<T> sinc_interp(
     const Halide::Runtime::Buffer<T> &x,
     const Halide::Runtime::Buffer<T> &ratios,
     std::size_t taps,
@@ -37,7 +37,7 @@ Halide::Runtime::Buffer<T> sinc_resample(
 // The returned starts can be passed to unpack_varlen with the packed output.
 template<SincSample T>
 std::pair<Halide::Runtime::Buffer<T>, std::vector<std::size_t>>
-sinc_resample_varlen(
+sinc_interp_varlen(
     const Halide::Runtime::Buffer<T> &x,
     double ratio,
     std::size_t taps,
@@ -47,7 +47,7 @@ sinc_resample_varlen(
 
 template<SincSample T>
 std::pair<Halide::Runtime::Buffer<T>, std::vector<std::size_t>>
-sinc_resample_varlen(
+sinc_interp_varlen(
     const Halide::Runtime::Buffer<T> &x,
     double ratio,
     std::size_t taps,
@@ -56,7 +56,7 @@ sinc_resample_varlen(
 
 template<SincSample T>
 std::pair<Halide::Runtime::Buffer<T>, std::vector<std::size_t>>
-sinc_resample_varlen(
+sinc_interp_varlen(
     const Halide::Runtime::Buffer<T> &x,
     const Halide::Runtime::Buffer<T> &ratios,
     std::size_t taps,
@@ -66,7 +66,7 @@ sinc_resample_varlen(
 
 template<SincSample T>
 std::pair<Halide::Runtime::Buffer<T>, std::vector<std::size_t>>
-sinc_resample_varlen(
+sinc_interp_varlen(
     const Halide::Runtime::Buffer<T> &x,
     const Halide::Runtime::Buffer<T> &ratios,
     std::size_t taps,
@@ -74,15 +74,15 @@ sinc_resample_varlen(
     Backend backend = Backend::Cpu);
 
 // Host planning uses the same clock independently of the tap count.
-std::size_t sinc_resample_output_length(std::size_t inputLength, double ratio);
-std::size_t sinc_resample_input_length(std::size_t outputs, double ratio);
+std::size_t sinc_interp_output_length(std::size_t inputLength, double ratio);
+std::size_t sinc_interp_input_length(std::size_t outputs, double ratio);
 
 template<SincSample T>
-std::size_t sinc_resample_output_length(
+std::size_t sinc_interp_output_length(
     const Halide::Runtime::Buffer<T> &ratios);
 
 template<SincSample T>
-std::size_t sinc_resample_input_length(
+std::size_t sinc_interp_input_length(
     const Halide::Runtime::Buffer<T> &ratios,
     std::size_t outputs);
 

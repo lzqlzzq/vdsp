@@ -5,7 +5,7 @@
 #include <numbers>
 #include <vector>
 
-namespace vdsp::detail::sinc_resample {
+namespace vdsp::detail::sinc_interp {
 
 enum class Mode { Table, Farrow };
 
@@ -41,4 +41,4 @@ inline double sinc(double u) {
     return u == 0.0 ? 1.0 : std::sin(pi * u) / (pi * u);
 }
 
-}  // namespace vdsp::detail::sinc_resample
+}  // namespace vdsp::detail::sinc_interp
