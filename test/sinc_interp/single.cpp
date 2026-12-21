@@ -1,6 +1,6 @@
 // Compare both kernels with direct double-precision Kaiser-sinc evaluation.
 #include "vdsp/sinc_interp.hpp"
-#include "sinc_interp/polyphase.hpp"
+#include "utils/divider.hpp"
 
 #include <HalideBuffer.h>
 
@@ -227,11 +227,11 @@ std::vector<double> fixedReference(const std::vector<double> &x, FixedRate rate,
 }
 
 void testTableDivider() {
-    using namespace vdsp::detail::sinc_interp;
+    constexpr int kMaxFactor = 4096;
     constexpr uint32_t limit = std::numeric_limits<int32_t>::max();
     std::mt19937 rng(147);
     for (uint32_t p = 1; p <= kMaxFactor; ++p) {
-        const auto [magic, shift] = tableDivider(p);
+        const auto [magic, shift] = vdsp::detail::makeDivider(p);
         const auto verify = [&](uint32_t x) {
             const uint32_t high = (uint64_t(x) * magic) >> 32;
             const uint32_t quotient = p == 1 ? x : (high >> shift);

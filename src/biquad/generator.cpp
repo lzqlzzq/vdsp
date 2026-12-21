@@ -20,28 +20,15 @@ public:
     Output<Buffer<>> output{"output"};
 
     void configure() {
-        x.set_type(sample_type); cutOff.set_type(sample_type);
+        x.set_type(sample_type);
+        cutOff.set_type(sample_type);
         output.set_type(sample_type);
         output.set_dimensions(gather ? 1 : 2);
     }
 
     template<typename T, typename AccT, bool Varlen, bool Gather>
     void build() {
-        vdsp::detail::PipelineInputs in;
-        in.x = x; in.cutOff = cutOff;
-        in.chunkStart = chunkStart; in.chunkLen = chunkLen;
-        in.chunkReset = chunkReset; in.crossIndex = crossIndex;
-        in.pieceStart = pieceStart; in.pieceLen = pieceLen;
-        in.crossChunk = crossChunk; in.crossLastPiece = crossLastPiece;
-        in.crossPiece = crossPiece;
-        in.chunkMagic = chunkMagic; in.chunkShift = chunkShift;
-        in.sf = sf; in.Q = Q; in.chunkSize = chunkSize; in.numChunks = numChunks;
-        in.numCross = numCross; in.numPieces = numPieces; in.biquadType = biquadType;
-        auto graph = vdsp::detail::buildAlgorithm<T, AccT, Varlen, Gather>(get_target(), in);
-        if (get_target().has_gpu_feature())
-            vdsp::detail::scheduleGpu<T, AccT, Varlen, Gather>(graph, get_target());
-        else vdsp::detail::scheduleCpu<T, AccT, Varlen, Gather>(graph, get_target());
-        output = graph.out;
+        output = vdsp::detail::buildPipeline<T, AccT, Varlen, Gather>(get_target(), *this).out;
     }
 
     template<typename T, typename AccT>

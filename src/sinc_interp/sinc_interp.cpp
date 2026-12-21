@@ -1,5 +1,7 @@
 #include "vdsp/sinc_interp.hpp"
 #include "runtime/runtime.hpp"
+#include "utils/divider.hpp"
+#include "utils/validation.hpp"
 #include "farrow.hpp"
 #include "polyphase.hpp"
 #if VDSP_USE_JIT
@@ -15,7 +17,6 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
-#include <string>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -32,9 +33,7 @@ constexpr const char *kVarlenOp = "sinc_interp_varlen";
 constexpr const char *kOutLenOp = "sinc_interp_output_length";
 constexpr const char *kInLenOp = "sinc_interp_input_length";
 
-[[noreturn]] void invalid(const char *op, const std::string &reason) {
-    throw std::invalid_argument(std::string("vdsp::") + op + ": " + reason);
-}
+using detail::invalid;
 
 int32_t validatePadding(const char *op, SincPadding padding) {
     switch (padding) {
@@ -57,25 +56,8 @@ int32_t validateTaps(const char *op, std::size_t taps) {
     return static_cast<int32_t>(taps);
 }
 
-template<typename T> int32_t require1DBuffer(const char *op, const Buffer<T> &buf, const char *name) {
-    if (buf.type() != halide_type_of<T>()) {
-        invalid(op, std::string(name) + " has an invalid sample type");
-    }
-    if (buf.dimensions() != 1 || (buf.raw_buffer()->host == nullptr && buf.raw_buffer()->device == 0)) {
-        invalid(op, std::string(name) + " must be a defined one-dimensional buffer");
-    }
-    if (buf.dim(0).stride() != 1 || buf.dim(0).min() != 0) {
-        invalid(op, std::string(name) + " must be contiguous and start at index 0");
-    }
-    const int32_t n = buf.dim(0).extent();
-    if (n <= 0) {
-        invalid(op, std::string(name) + " must be non-empty");
-    }
-    return n;
-}
-
 template<typename T> int32_t requireHostRatios(const char *op, const Buffer<T> &ratios) {
-    const int32_t n = require1DBuffer(op, ratios, "ratios");
+    const int32_t n = detail::require_1d_buffer(op, "ratios", ratios);
     runtime::require_host(op, "ratios", *ratios.raw_buffer());
     return n;
 }
@@ -291,18 +273,6 @@ template<typename T> Buffer<T> makeArgBuffer(std::vector<T> &data, Backend backe
     return owned;
 }
 
-void validateIndices(const char *op, const std::vector<std::size_t> &indices, int32_t totalLen) {
-    if (indices.empty() || indices.front() != 0 ||
-        indices.back() >= static_cast<std::size_t>(totalLen)) {
-        invalid(op, "indices must be non-empty, start at 0 and end below x.length()");
-    }
-    for (std::size_t c = 1; c < indices.size(); ++c) {
-        if (indices[c] <= indices[c - 1]) {
-            invalid(op, "indices must be strictly increasing");
-        }
-    }
-}
-
 struct Parameters {
     int32_t n, taps, padMode;
 };
@@ -310,7 +280,7 @@ struct Parameters {
 template<typename T>
 Parameters prepare(const char *op, const Buffer<T> &x, std::size_t taps, SincPadding padding,
                    Backend backend) {
-    const int32_t n = require1DBuffer(op, x, "x");
+    const int32_t n = detail::require_1d_buffer(op, "x", x);
     if (backend != Backend::Cpu && !std::is_same_v<T, float>) {
         invalid(op, "GPU supports float only; select CPU for double");
     }
@@ -371,7 +341,7 @@ Buffer<T> run(const Buffer<T> &x, const Parameters &params, int32_t count, HostS
     // Only call-local descriptors can acquire device state during an upload.
     if constexpr (Kind == Mode::Table) {
         auto table = interp::cachedTable<T>(params.taps, clock->p);
-        const auto divider = interp::tableDivider(clock->p);
+        const auto divider = detail::makeDivider(clock->p);
         invoke(table, count, clock->q, divider.magic, divider.shift);
     } else {
         auto farrow = interp::cachedFarrowBuffers<T>(params.taps);
@@ -392,7 +362,7 @@ runPacked(const Buffer<T> &x, const Rate &rate, std::size_t taps, SincPadding pa
         if (requireHostRatios(kVarlenOp, rate) != params.n)
             invalid(kVarlenOp, "x and ratios must have the same length");
     }
-    validateIndices(kVarlenOp, indices, params.n);
+    detail::require_indices(kVarlenOp, indices, params.n);
     const auto blocks = indices.size();
     const auto length = [&](std::size_t c) {
         const auto end = c + 1 < blocks ? indices[c + 1] : static_cast<std::size_t>(params.n);
@@ -447,7 +417,7 @@ std::size_t sinc_interp_input_length(std::size_t outputs, double ratio) {
 
 template<SincSample T>
 Buffer<T> sinc_interp(const Buffer<T> &x, double ratio, std::size_t taps, SincPadding padding,
-                        Backend backend) {
+                      Backend backend) {
     const auto params = prepare(kSingleOp, x, taps, padding, backend);
     const FixedClock clock(kSingleOp, ratio);
     const auto count = clock.count(kSingleOp, params.n);
@@ -484,8 +454,8 @@ std::size_t sinc_interp_input_length(const Buffer<T> &ratios, std::size_t output
 }
 
 template<SincSample T>
-Buffer<T> sinc_interp(const Buffer<T> &x, const Buffer<T> &ratios, std::size_t taps,
-                        SincPadding padding, Backend backend) {
+Buffer<T> sinc_interp(const Buffer<T> &x, const Buffer<T> &ratios, std::size_t taps, SincPadding padding,
+                      Backend backend) {
     const auto params = prepare(kSingleOp, x, taps, padding, backend);
     if (requireHostRatios(kSingleOp, ratios) != params.n)
         invalid(kSingleOp, "x and ratios must have the same length");
@@ -499,66 +469,51 @@ Buffer<T> sinc_interp(const Buffer<T> &x, const Buffer<T> &ratios, std::size_t t
 template<SincSample T>
 std::pair<Buffer<T>, std::vector<std::size_t>>
 sinc_interp_varlen(const Buffer<T> &x, double ratio, std::size_t taps, SincPadding padding,
-                     const std::vector<std::size_t> &indices, Backend backend) {
+                   const std::vector<std::size_t> &indices, Backend backend) {
     return runPacked(x, FixedClock(kVarlenOp, ratio), taps, padding, indices, backend);
 }
 
 template<SincSample T>
 std::pair<Buffer<T>, std::vector<std::size_t>>
 sinc_interp_varlen(const Buffer<T> &x, double ratio, std::size_t taps,
-                     const std::vector<std::size_t> &indices, Backend backend) {
+                   const std::vector<std::size_t> &indices, Backend backend) {
     return sinc_interp_varlen(x, ratio, taps, ZeroPad, indices, backend);
 }
 
 template<SincSample T>
 std::pair<Buffer<T>, std::vector<std::size_t>>
 sinc_interp_varlen(const Buffer<T> &x, const Buffer<T> &ratios, std::size_t taps, SincPadding padding,
-                     const std::vector<std::size_t> &indices, Backend backend) {
+                   const std::vector<std::size_t> &indices, Backend backend) {
     return runPacked(x, ratios, taps, padding, indices, backend);
 }
 
 template<SincSample T>
 std::pair<Buffer<T>, std::vector<std::size_t>>
 sinc_interp_varlen(const Buffer<T> &x, const Buffer<T> &ratios, std::size_t taps,
-                     const std::vector<std::size_t> &indices, Backend backend) {
+                   const std::vector<std::size_t> &indices, Backend backend) {
     return sinc_interp_varlen(x, ratios, taps, ZeroPad, indices, backend);
 }
 
-template Buffer<float> sinc_interp<float>(const Buffer<float> &, double, std::size_t, SincPadding,
-                                            Backend);
-template Buffer<double> sinc_interp<double>(const Buffer<double> &, double, std::size_t, SincPadding,
-                                              Backend);
-template Buffer<float> sinc_interp<float>(const Buffer<float> &, const Buffer<float> &, std::size_t,
-                                            SincPadding, Backend);
-template Buffer<double> sinc_interp<double>(const Buffer<double> &, const Buffer<double> &,
-                                              std::size_t, SincPadding, Backend);
-template std::pair<Buffer<float>, std::vector<std::size_t>>
-sinc_interp_varlen<float>(const Buffer<float> &, double, std::size_t, SincPadding,
-                            const std::vector<std::size_t> &, Backend);
-template std::pair<Buffer<double>, std::vector<std::size_t>>
-sinc_interp_varlen<double>(const Buffer<double> &, double, std::size_t, SincPadding,
-                             const std::vector<std::size_t> &, Backend);
-template std::pair<Buffer<float>, std::vector<std::size_t>>
-sinc_interp_varlen<float>(const Buffer<float> &, double, std::size_t, const std::vector<std::size_t> &,
-                            Backend);
-template std::pair<Buffer<double>, std::vector<std::size_t>>
-sinc_interp_varlen<double>(const Buffer<double> &, double, std::size_t,
-                             const std::vector<std::size_t> &, Backend);
-template std::pair<Buffer<float>, std::vector<std::size_t>>
-sinc_interp_varlen<float>(const Buffer<float> &, const Buffer<float> &, std::size_t, SincPadding,
-                            const std::vector<std::size_t> &, Backend);
-template std::pair<Buffer<double>, std::vector<std::size_t>>
-sinc_interp_varlen<double>(const Buffer<double> &, const Buffer<double> &, std::size_t, SincPadding,
-                             const std::vector<std::size_t> &, Backend);
-template std::pair<Buffer<float>, std::vector<std::size_t>>
-sinc_interp_varlen<float>(const Buffer<float> &, const Buffer<float> &, std::size_t,
-                            const std::vector<std::size_t> &, Backend);
-template std::pair<Buffer<double>, std::vector<std::size_t>>
-sinc_interp_varlen<double>(const Buffer<double> &, const Buffer<double> &, std::size_t,
-                             const std::vector<std::size_t> &, Backend);
-template std::size_t sinc_interp_output_length<float>(const Buffer<float> &);
-template std::size_t sinc_interp_output_length<double>(const Buffer<double> &);
-template std::size_t sinc_interp_input_length<float>(const Buffer<float> &, std::size_t);
-template std::size_t sinc_interp_input_length<double>(const Buffer<double> &, std::size_t);
+#define VDSP_INSTANTIATE_SINC_INTERP(T)                                                                 \
+    template Buffer<T> sinc_interp<T>(const Buffer<T> &, double, std::size_t, SincPadding, Backend);    \
+    template Buffer<T> sinc_interp<T>(const Buffer<T> &, const Buffer<T> &, std::size_t, SincPadding,   \
+                                      Backend);                                                         \
+    template std::pair<Buffer<T>, std::vector<std::size_t>> sinc_interp_varlen<T>(                      \
+        const Buffer<T> &, double, std::size_t, SincPadding, const std::vector<std::size_t> &,          \
+        Backend);                                                                                       \
+    template std::pair<Buffer<T>, std::vector<std::size_t>> sinc_interp_varlen<T>(                      \
+        const Buffer<T> &, double, std::size_t, const std::vector<std::size_t> &, Backend);             \
+    template std::pair<Buffer<T>, std::vector<std::size_t>> sinc_interp_varlen<T>(                      \
+        const Buffer<T> &, const Buffer<T> &, std::size_t, SincPadding,                                 \
+        const std::vector<std::size_t> &, Backend);                                                     \
+    template std::pair<Buffer<T>, std::vector<std::size_t>> sinc_interp_varlen<T>(                      \
+        const Buffer<T> &, const Buffer<T> &, std::size_t, const std::vector<std::size_t> &, Backend);  \
+    template std::size_t sinc_interp_output_length<T>(const Buffer<T> &);                               \
+    template std::size_t sinc_interp_input_length<T>(const Buffer<T> &, std::size_t);
+
+VDSP_INSTANTIATE_SINC_INTERP(float)
+VDSP_INSTANTIATE_SINC_INTERP(double)
+
+#undef VDSP_INSTANTIATE_SINC_INTERP
 
 }  // namespace vdsp

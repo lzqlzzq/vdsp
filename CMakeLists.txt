@@ -35,7 +35,8 @@ block(SCOPE_FOR VARIABLES)
         configure_file(cmake/halide_runtime_prefix_map.sh "${runtime_launcher}" COPYONLY
             FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
         list(PREPEND CMAKE_C_COMPILER_LAUNCHER
-            "${runtime_launcher}" "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.")
+            "${runtime_launcher}" "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=."
+            "-ffile-prefix-map=${CMAKE_CURRENT_BINARY_DIR}=.")
     endif()
     add_subdirectory(3rdparty/Halide EXCLUDE_FROM_ALL)
 endblock()
@@ -66,7 +67,8 @@ foreach(backend IN LISTS VDSP_GPU_BACKENDS)
 endforeach()
 if(NOT MSVC)
     target_compile_options(vdsp PRIVATE -Wall -Wextra -Wpedantic
-        "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.")
+        "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=."
+        "-ffile-prefix-map=${CMAKE_CURRENT_BINARY_DIR}=.")
 endif()
 include(cmake/VdspOperators.cmake)
 add_subdirectory(src/biquad)

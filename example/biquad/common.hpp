@@ -1,11 +1,10 @@
 #pragma once
 
-// Small helpers shared by the examples (signal generation, error, timing).
+#include <HalideBuffer.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
 #include <functional>
 #include <random>
 #include <vector>
@@ -25,7 +24,7 @@ inline std::vector<float> makeSignalF(int n, unsigned seed) {
     return x;
 }
 
-inline std::vector<double> makeSignalD(const std::vector<float> &x) {
+inline std::vector<double> toDouble(const std::vector<float> &x) {
     return std::vector<double>(x.begin(), x.end());
 }
 
@@ -40,24 +39,12 @@ inline std::vector<float> makeCutoffF(int n, double f0, double f1) {
     return cutoff;
 }
 
-inline std::vector<double> makeCutoffD(const std::vector<float> &cutoff) {
-    return std::vector<double>(cutoff.begin(), cutoff.end());
-}
-
-inline Halide::Runtime::Buffer<float> toBuffer(const std::vector<float> &v) {
-    Halide::Runtime::Buffer<float> b(static_cast<int>(v.size()));
-    for (size_t i = 0; i < v.size(); ++i) {
-        b(static_cast<int>(i)) = v[i];
-    }
-    return b;
-}
-
-inline Halide::Runtime::Buffer<double> toBuffer(const std::vector<double> &v) {
-    Halide::Runtime::Buffer<double> b(static_cast<int>(v.size()));
-    for (size_t i = 0; i < v.size(); ++i) {
-        b(static_cast<int>(i)) = v[i];
-    }
-    return b;
+template<typename T>
+Halide::Runtime::Buffer<T> toBuffer(const std::vector<T> &v) {
+    Halide::Runtime::Buffer<T> buffer(static_cast<int>(v.size()));
+    std::copy(v.begin(), v.end(), buffer.data());
+    if (!v.empty()) buffer.set_host_dirty();
+    return buffer;
 }
 
 template<typename T>

@@ -10,8 +10,8 @@ int main() {
     const int chunk = 256;
     const auto xF = example::makeSignalF(n, 1);
     const auto cutF = example::makeCutoffF(n, 100.0, 5000.0);
-    const auto xD = example::makeSignalD(xF);
-    const auto cutD = example::makeCutoffD(cutF);
+    const auto xD = example::toDouble(xF);
+    const auto cutD = example::toDouble(cutF);
 
     auto xFb = example::toBuffer(xF);
     auto cutFb = example::toBuffer(cutF);

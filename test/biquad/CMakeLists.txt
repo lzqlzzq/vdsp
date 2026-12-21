@@ -1,9 +1,5 @@
-# vdsp test suite.
-#
-# std::thread is used by the concurrency test; Threads::Threads is required for
-# portability (e.g. -pthread on Linux, no-op on macOS/Windows).
-
 add_executable(biquad_test test.cpp)
+target_include_directories(biquad_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(biquad_test PRIVATE vdsp::vdsp Threads::Threads)
 if(NOT MSVC)
     target_compile_options(biquad_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
