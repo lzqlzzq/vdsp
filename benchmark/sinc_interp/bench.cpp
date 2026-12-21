@@ -1,9 +1,9 @@
-// End-to-end benchmarks for fixed-rate and variable-rate sinc resampling (single and varlen).
+// End-to-end benchmarks for fixed-rate and variable-rate sinc interpolation (single and varlen).
 //
-//   ./sinc_resample_bench          CPU float/double
-//   ./sinc_resample_bench --gpu    every GPU backend included in the build
+//   ./sinc_interp_bench          CPU float/double
+//   ./sinc_interp_bench --gpu    every GPU backend included in the build
 
-#include "vdsp/sinc_resample.hpp"
+#include "vdsp/sinc_interp.hpp"
 #include "vdsp/varlen.hpp"
 
 #ifdef VDSP_BENCH_SOXR
@@ -75,7 +75,7 @@ template<typename T> void runFixed(const Case &c, vdsp::Backend backend, double 
     Buffer<T> x(c.inputLen);
     for (int i = 0; i < c.inputLen; ++i) x(i) = static_cast<T>(dist(rng));
     upload(x, backend);
-    const auto run = [&] { return vdsp::sinc_resample(x, rate, c.taps, vdsp::ZeroPad, backend); };
+    const auto run = [&] { return vdsp::sinc_interp(x, rate, c.taps, vdsp::ZeroPad, backend); };
     const auto outputs = run().width();
     const double ms = bestMs(run, outputs > 200000 ? 3 : 8);
     std::printf("%-10s %-4s %-6s taps=%4d N=%7d M=%7d  %7.3f ms  (%6.1f Ms/s)\n", c.name,
@@ -85,7 +85,7 @@ template<typename T> void runFixed(const Case &c, vdsp::Backend backend, double 
 
 template<typename T> void runFixedCases(vdsp::Backend backend) {
     const auto n = [](int m) {
-        return static_cast<int>(vdsp::sinc_resample_input_length(m, audioRate));
+        return static_cast<int>(vdsp::sinc_interp_input_length(m, audioRate));
     };
     for (int taps : {63, 64, 255, 256, 511, 512}) {
         runFixed<T>({"fixed", taps, n(48000)}, backend);
@@ -105,7 +105,7 @@ template<typename T> void runSingle(const Case &c, vdsp::Backend backend) {
         ratios(i) = static_cast<T>(1.0 + 0.15 * std::sin(2.0 * pi * i / c.inputLen));
     }
     upload(x, backend);
-    const auto run = [&] { return vdsp::sinc_resample(x, ratios, c.taps, vdsp::ZeroPad, backend); };
+    const auto run = [&] { return vdsp::sinc_interp(x, ratios, c.taps, vdsp::ZeroPad, backend); };
     const auto outLen = run().width();
     const double ms = bestMs(run, c.inputLen > 200000 ? 3 : 8);
     std::printf("%-10s %-4s %-6s taps=%4d N=%7d M=%7d  %7.3f ms  (%6.1f Ms/s)\n", c.name,
@@ -136,8 +136,8 @@ void runVarlen(int blocks, int blockLen, int taps, vdsp::Backend backend, bool f
     if (!fixed) rb = vdsp::pack_varlen(rs).first;
 
     const auto batch = [&] {
-        if (fixed) return vdsp::sinc_resample_varlen(xb, audioRate, taps, indices, backend);
-        return vdsp::sinc_resample_varlen(xb, rb, taps, vdsp::ZeroPad, indices, backend);
+        if (fixed) return vdsp::sinc_interp_varlen(xb, audioRate, taps, indices, backend);
+        return vdsp::sinc_interp_varlen(xb, rb, taps, vdsp::ZeroPad, indices, backend);
     };
     const auto totalOut = batch().first.width();
     const int reps = blocks >= 64 ? 3 : 8;
@@ -146,9 +146,9 @@ void runVarlen(int blocks, int blockLen, int taps, vdsp::Backend backend, bool f
         [&] {
             for (int c = 0; c < blocks; ++c) {
                 if (fixed)
-                    vdsp::sinc_resample(xs[c], audioRate, taps, vdsp::ZeroPad, backend);
+                    vdsp::sinc_interp(xs[c], audioRate, taps, vdsp::ZeroPad, backend);
                 else
-                    vdsp::sinc_resample(xs[c], rs[c], taps, vdsp::ZeroPad, backend);
+                    vdsp::sinc_interp(xs[c], rs[c], taps, vdsp::ZeroPad, backend);
             }
         },
         reps);
@@ -177,7 +177,7 @@ template<typename T> void compareFixedSoxr() {
     std::unique_ptr<soxr, decltype(&soxr_delete)> probe(
         soxr_create(n, m, 1, &status, &io, &quality, &runtime), soxr_delete);
     checkSoxr(status);
-    const auto runVdsp = [&] { return vdsp::sinc_resample(x, audioRate, 64); };
+    const auto runVdsp = [&] { return vdsp::sinc_interp(x, audioRate, 64); };
     const auto runSoxr = [&] {
         Buffer<T> y(m);
         std::size_t used = 0, made = 0;
@@ -220,7 +220,7 @@ template<typename T> void compareSoxr() {
         x(i) = static_cast<T>(tone(i));
         ratios(i) = static_cast<T>(rates[(i / block) % 2]);
     }
-    const auto runVdsp = [&] { return vdsp::sinc_resample(x, ratios, 64); };
+    const auto runVdsp = [&] { return vdsp::sinc_interp(x, ratios, 64); };
     const auto runSoxr = [&](bool report = false) {
         const auto io = soxr_io_spec(type, type);
         const auto quality = soxr_quality_spec(SOXR_HQ, SOXR_VR);
@@ -293,7 +293,7 @@ int main(int argc, char **argv) {
         {"quality", 256, 48000},
         {"chunk", 128, 1024000},
     };
-    const int fixedLen = static_cast<int>(vdsp::sinc_resample_input_length(4096, audioRate));
+    const int fixedLen = static_cast<int>(vdsp::sinc_interp_input_length(4096, audioRate));
     try {
         if (gpu) {
             int tested = 0;

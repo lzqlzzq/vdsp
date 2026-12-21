@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-namespace vdsp::detail::sinc_resample {
+namespace vdsp::detail::sinc_interp {
 
 constexpr int kMaxFactor = 4096;
 constexpr int kMaxTableValues = 4'000'000;
@@ -68,4 +68,4 @@ template<typename T> Halide::Runtime::Buffer<T> cachedTable(int taps, int phases
     return lru.front().second;
 }
 
-}  // namespace vdsp::detail::sinc_resample
+}  // namespace vdsp::detail::sinc_interp

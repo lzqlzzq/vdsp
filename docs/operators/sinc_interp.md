@@ -1,7 +1,7 @@
-# Sinc resampling
+# Sinc interpolation
 
-Include [`<vdsp/sinc_resample.hpp>`](../../include/vdsp/sinc_resample.hpp).
-Use `sinc_resample(x, rate, taps, padding, backend)` for a single sequence.
+Include [`<vdsp/sinc_interp.hpp>`](../../include/vdsp/sinc_interp.hpp).
+Use `sinc_interp(x, rate, taps, padding, backend)` for a single sequence.
 Each rate is the number of **output samples per input sample**. A rate
 above one upsamples. A rate below one downsamples. Apply a low-pass filter
 before downsampling if the input contains energy above the local output
@@ -11,7 +11,7 @@ Use a nonempty, contiguous, zero-based 1D signal of length `L`. Supply a
 finite positive `double` or a buffer of finite positive rates of the same
 type, layout and length as the signal. All input and output lengths,
 including the requested counts for planning, must be in `[1, INT32_MAX]`.
-Every call starts a new clock at zero. The [CPU example](../../example/sinc_resample/cpu.cpp)
+Every call starts a new clock at zero. The [CPU example](../../example/sinc_interp/cpu.cpp)
 uses both rate forms.
 
 ## Clocks and length planning
@@ -26,8 +26,8 @@ can change samples near the new padding boundary.
 
 ### Fixed rate
 
-Call `sinc_resample_output_length(L, ratio)` or
-`sinc_resample_input_length(outputs, ratio)`. A bounded continued fraction
+Call `sinc_interp_output_length(L, ratio)` or
+`sinc_interp_input_length(outputs, ratio)`. A bounded continued fraction
 search recognizes a reduced fraction `p/q` only when both factors are in
 `[1, 4096]` and their double quotient equals the supplied value exactly.
 For example, `48000.0 / 44100` gives `160/147` and 44100 inputs give
@@ -64,8 +64,8 @@ The two modes use the same length rules.
 
 ### Variable rate
 
-Call `sinc_resample_output_length(ratios)` or
-`sinc_resample_input_length(ratios, outputs)`. Both helpers validate the
+Call `sinc_interp_output_length(ratios)` or
+`sinc_interp_input_length(ratios, outputs)`. Both helpers validate the
 entire buffer. The second rejects requests above its output capacity.
 The host computes a nondecreasing clock with Neumaier compensated double
 summation of `ratios[0..i)`. For each output it records the center and
@@ -115,8 +115,8 @@ first dimension contiguous. Padding applies separately to each sequence.
 Pass starts after the operator arguments. Omit padding for `ZeroPad`.
 
 ```cpp
-auto [y, starts] = vdsp::sinc_resample_varlen(x, 1.5, 63, indices);
-auto [z, offsets] = vdsp::sinc_resample_varlen(x, ratios, 64, vdsp::ClampPad, indices);
+auto [y, starts] = vdsp::sinc_interp_varlen(x, 1.5, 63, indices);
+auto [z, offsets] = vdsp::sinc_interp_varlen(x, ratios, 64, vdsp::ClampPad, indices);
 ```
 
 Supply a nonempty, strictly increasing vector of input starts. Begin at
@@ -124,7 +124,7 @@ zero and end below the packed input length. Omit the end sentinel. A
 packed ratio buffer uses the same starts. Each clock restarts independently.
 The operator checks the total of all individually rounded lengths before
 allocating the output or grid. The result contains packed samples and
-output starts for `unpack_varlen`. See the [batch example](../../example/sinc_resample/varlen.cpp).
+output starts for `unpack_varlen`. See the [batch example](../../example/sinc_interp/varlen.cpp).
 
 ## Backend, lifetime and errors
 
@@ -149,14 +149,14 @@ Compilation, execution and synchronization failures raise `std::runtime_error`.
 
 ## Accuracy and benchmarks
 
-The [single-sequence tests](../../test/sinc_resample/single.cpp) compare
+The [single-sequence tests](../../test/sinc_interp/single.cpp) compare
 against direct double-precision Kaiser-sinc evaluation. They include
 noisy tones at 0.031 and 0.077 cycles per input sample, audio rate pairs,
 irrational rates, variable sweeps and steps from 0.45 to 2.15, and short
 inputs with up to 16384 taps. Relative RMS error must be below 1e-5 for
 CPU float, 1e-9 for CPU double and 1e-4 for GPU float on the tested cases.
 
-Enable `VDSP_BUILD_BENCHMARKS` and build `sinc_resample_bench`. Run it
+Enable `VDSP_BUILD_BENCHMARKS` and build `sinc_interp_bench`. Run it
 without arguments for CPU or with `--gpu` for configured GPU backends.
 The best warm timing includes planning, allocation, execution, completion
 and output release. It excludes input generation, packing and external

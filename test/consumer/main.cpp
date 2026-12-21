@@ -1,5 +1,5 @@
 #include <vdsp/biquad.hpp>
-#include <vdsp/sinc_resample.hpp>
+#include <vdsp/sinc_interp.hpp>
 #include <vdsp/varlen.hpp>
 #include <cmath>
 #include <cstdint>
@@ -37,12 +37,12 @@ int main() {
     if (x.data() != data) return 1;
     for (int i = 0; i < 19; ++i) if (x(i) != y(i)) return 1;
 
-    auto rate = vdsp::sinc_resample(x, 1.0, 9);
-    if (vdsp::sinc_resample_output_length(19, 2.0) != 38 ||
-        vdsp::sinc_resample_input_length(20, 2.0) != 10) return 1;
+    auto rate = vdsp::sinc_interp(x, 1.0, 9);
+    if (vdsp::sinc_interp_output_length(19, 2.0) != 38 ||
+        vdsp::sinc_interp_input_length(20, 2.0) != 10) return 1;
     const std::vector<std::size_t> starts{0, 9};
-    const auto batch = vdsp::sinc_resample_varlen(x, 1.0, 9, starts);
-    const auto fixed = vdsp::sinc_resample_varlen(x, 2.0, 8, vdsp::ClampPad, starts);
+    const auto batch = vdsp::sinc_interp_varlen(x, 1.0, 9, starts);
+    const auto fixed = vdsp::sinc_interp_varlen(x, 2.0, 8, vdsp::ClampPad, starts);
     if (rate.width() != 19 || batch.second != starts || batch.first.width() != 19 ||
         fixed.first.width() != 38 || fixed.second != std::vector<std::size_t>{0, 18}) return 1;
     for (int i = 0; i < 19; ++i) {
@@ -51,14 +51,14 @@ int main() {
 
     Halide::Runtime::Buffer<double> vrRatios(19);
     vrRatios.fill(2.0);
-    if (vdsp::sinc_resample_output_length(vrRatios) != 38 ||
-        vdsp::sinc_resample_input_length(vrRatios, 20) != 10) return 1;
-    const auto vrSingle = vdsp::sinc_resample(x, vrRatios, 8, vdsp::ReflectPad);
+    if (vdsp::sinc_interp_output_length(vrRatios) != 38 ||
+        vdsp::sinc_interp_input_length(vrRatios, 20) != 10) return 1;
+    const auto vrSingle = vdsp::sinc_interp(x, vrRatios, 8, vdsp::ReflectPad);
     if (vrSingle.width() != 38) return 1;
     for (int i = 0; i < 19; ++i) if (vrSingle(2 * i) != x(i)) return 1;
-    auto [vrBatch, vrIdx] = vdsp::sinc_resample_varlen(
+    auto [vrBatch, vrIdx] = vdsp::sinc_interp_varlen(
         x, vrRatios, 8, vdsp::CircularPad, {0, 9});
-    const auto vrDefault = vdsp::sinc_resample_varlen(x, vrRatios, 8, starts);
+    const auto vrDefault = vdsp::sinc_interp_varlen(x, vrRatios, 8, starts);
     if (vrDefault.second != vrIdx || vrDefault.first.width() != 38) return 1;
     const auto vrUnpacked = vdsp::unpack_varlen(std::move(vrBatch), vrIdx);
     if (vrIdx != std::vector<std::size_t>{0, 18} || vrUnpacked.size() != 2 ||

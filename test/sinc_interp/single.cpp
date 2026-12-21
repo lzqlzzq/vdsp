@@ -1,6 +1,6 @@
 // Compare both kernels with direct double-precision Kaiser-sinc evaluation.
-#include "vdsp/sinc_resample.hpp"
-#include "sinc_resample/polyphase.hpp"
+#include "vdsp/sinc_interp.hpp"
+#include "sinc_interp/polyphase.hpp"
 
 #include <HalideBuffer.h>
 
@@ -227,7 +227,7 @@ std::vector<double> fixedReference(const std::vector<double> &x, FixedRate rate,
 }
 
 void testTableDivider() {
-    using namespace vdsp::detail::sinc_resample;
+    using namespace vdsp::detail::sinc_interp;
     constexpr uint32_t limit = std::numeric_limits<int32_t>::max();
     std::mt19937 rng(147);
     for (uint32_t p = 1; p <= kMaxFactor; ++p) {
@@ -252,25 +252,25 @@ void testTableDivider() {
 }
 
 void testFixedPlanning() {
-    using vdsp::sinc_resample_input_length;
-    using vdsp::sinc_resample_output_length;
+    using vdsp::sinc_interp_input_length;
+    using vdsp::sinc_interp_output_length;
     constexpr std::size_t limit = std::numeric_limits<int32_t>::max();
-    check(sinc_resample_output_length(44100, 48000.0 / 44100) == 48000 &&
-              sinc_resample_output_length(48000, 44100.0 / 48000) == 44100,
+    check(sinc_interp_output_length(44100, 48000.0 / 44100) == 48000 &&
+              sinc_interp_output_length(48000, 44100.0 / 48000) == 44100,
           "standard audio pairs recover exact lengths");
-    check(sinc_resample_output_length(1, std::numeric_limits<double>::denorm_min()) == 1 &&
-              sinc_resample_input_length(1, std::numeric_limits<double>::denorm_min()) == 1,
+    check(sinc_interp_output_length(1, std::numeric_limits<double>::denorm_min()) == 1 &&
+              sinc_interp_input_length(1, std::numeric_limits<double>::denorm_min()) == 1,
           "subnormal ratio produces one output");
-    check(sinc_resample_output_length(limit, 1) == limit &&
-              sinc_resample_input_length(limit, 1) == limit,
+    check(sinc_interp_output_length(limit, 1) == limit &&
+              sinc_interp_input_length(limit, 1) == limit,
           "INT32_MAX is inclusive");
     for (int q : {1, 3, 147, 160, 4095, 4096}) {
         for (int p = 1; p <= 4096; p += 7) {
             const double r = double(p) / q;
-            check(sinc_resample_output_length(q, r) == std::size_t(p), "bounded fraction is recovered");
+            check(sinc_interp_output_length(q, r) == std::size_t(p), "bounded fraction is recovered");
             const double above = std::nextafter(r, std::numeric_limits<double>::infinity());
-            check(sinc_resample_output_length(q, above) == std::size_t(p + 1) &&
-                      sinc_resample_input_length(p + 1, above) <= std::size_t(q),
+            check(sinc_interp_output_length(q, above) == std::size_t(p + 1) &&
+                      sinc_interp_input_length(p + 1, above) <= std::size_t(q),
                   "one ULP above a fraction is never snapped");
         }
     }
@@ -278,33 +278,33 @@ void testFixedPlanning() {
     for (int trial = 0; trial < 10000; ++trial) {
         const double rate = std::uniform_real_distribution<double>(0.05, 4)(rng);
         const std::size_t m = 1 + rng() % 100000000;
-        const auto n = sinc_resample_input_length(m, rate);
-        check(sinc_resample_output_length(n, rate) >= m &&
-                  (n == 1 || sinc_resample_output_length(n - 1, rate) < m),
+        const auto n = sinc_interp_input_length(m, rate);
+        check(sinc_interp_output_length(n, rate) >= m &&
+                  (n == 1 || sinc_interp_output_length(n - 1, rate) < m),
               "fixed clock gives the minimal input prefix");
     }
     for (auto n : {std::size_t(0), limit + 1, std::numeric_limits<std::size_t>::max()}) {
-        expectInvalid("invalid input length", [&] { sinc_resample_output_length(n, 1.0); });
-        expectInvalid("invalid requested length", [&] { sinc_resample_input_length(n, 1.0); });
+        expectInvalid("invalid input length", [&] { sinc_interp_output_length(n, 1.0); });
+        expectInvalid("invalid requested length", [&] { sinc_interp_input_length(n, 1.0); });
     }
     for (double rate : {0.0, -1.0, std::numeric_limits<double>::infinity(),
                         std::numeric_limits<double>::quiet_NaN()}) {
-        expectInvalid("invalid fixed ratio", [&] { sinc_resample_output_length(2, rate); });
-        expectInvalid("invalid fixed inverse", [&] { sinc_resample_input_length(2, rate); });
+        expectInvalid("invalid fixed ratio", [&] { sinc_interp_output_length(2, rate); });
+        expectInvalid("invalid fixed inverse", [&] { sinc_interp_input_length(2, rate); });
     }
     for (double rate : {2.0, std::nextafter(1.0, 2.0), std::numeric_limits<double>::max()})
-        expectInvalid("output overflow", [&] { sinc_resample_output_length(limit, rate); });
+        expectInvalid("output overflow", [&] { sinc_interp_output_length(limit, rate); });
     for (double rate : {0.5, 1e-300})
-        expectInvalid("input overflow", [&] { sinc_resample_input_length(limit, rate); });
+        expectInvalid("input overflow", [&] { sinc_interp_input_length(limit, rate); });
 }
 
 template<typename T> void testFixed(double tolerance) {
     double tableWorst = 0, farrowWorst = 0;
     const auto compare = [&](int n, FixedRate rate, int taps) {
         const auto x = bufferOf<T>(makeSignal(n, 47 + taps));
-        const auto planned = vdsp::sinc_resample_output_length(n, rate.ratio);
+        const auto planned = vdsp::sinc_interp_output_length(n, rate.ratio);
         for (auto pad : {vdsp::ZeroPad, vdsp::ClampPad, vdsp::ReflectPad, vdsp::CircularPad}) {
-            const auto y = vdsp::sinc_resample(x, rate.ratio, taps, pad);
+            const auto y = vdsp::sinc_interp(x, rate.ratio, taps, pad);
             const auto ref = fixedReference(toDouble(x), rate, taps, pad);
             check(planned == ref.size() && planned == static_cast<std::size_t>(y.width()),
                   "fixed output length is independent of taps");
@@ -341,36 +341,36 @@ template<typename T> void testFixed(double tolerance) {
     x(256) = -T(0);
     x(512) = std::numeric_limits<T>::quiet_NaN();
     for (int taps : {64, 16384}) {
-        const auto y = vdsp::sinc_resample(x, 257.0 / 256, taps);
+        const auto y = vdsp::sinc_interp(x, 257.0 / 256, taps);
         for (int i = 0; i < 3; ++i)
             check(std::memcmp(&x(i * 256), &y(i * 257), sizeof(T)) == 0,
                   "phase zero preserves signed zero and NaN bits on both paths");
     }
-    const auto y = vdsp::sinc_resample(x, 1.0, 63);
+    const auto y = vdsp::sinc_interp(x, 1.0, 63);
     check(std::memcmp(x.data(), y.data(), sizeof(T) * x.width()) == 0, "fixed identity");
     auto binary = bufferOf<T>(makeSignal(4097, 39));
     binary(4096) = -T(0);
-    const auto hit = vdsp::sinc_resample(binary, 4097.0 / 4096, 40);
+    const auto hit = vdsp::sinc_interp(binary, 4097.0 / 4096, 40);
     check(std::memcmp(&binary(4096), &hit(4097), sizeof(T)) == 0,
           "noncompact binary ratio preserves exact nonzero clock hits");
     x.fill(T(0.37));
     for (auto pad : {vdsp::ClampPad, vdsp::ReflectPad, vdsp::CircularPad}) {
         for (auto rate : {0.75, std::sqrt(2.0)}) {
-            const auto dc = vdsp::sinc_resample(x, rate, 64, pad);
+            const auto dc = vdsp::sinc_interp(x, rate, 64, pad);
             for (int i = 0; i < dc.width(); ++i)
                 check(std::abs(dc(i) - x(0)) < tolerance, "fixed DC preserved");
         }
     }
-    expectInvalid("bad fixed rate", [&] { vdsp::sinc_resample(x, 0.0, 3); });
-    expectInvalid("bad fixed tap count", [&] { vdsp::sinc_resample(x, 0.5, 16385); });
+    expectInvalid("bad fixed rate", [&] { vdsp::sinc_interp(x, 0.0, 3); });
+    expectInvalid("bad fixed tap count", [&] { vdsp::sinc_interp(x, 0.5, 16385); });
     expectInvalid("empty fixed input",
-                  [&] { vdsp::sinc_resample(Halide::Runtime::Buffer<T>(0), 1.0, 2); });
+                  [&] { vdsp::sinc_interp(Halide::Runtime::Buffer<T>(0), 1.0, 2); });
     auto strided = x.copy();
     strided.raw_buffer()->dim[0].stride = 2;
-    expectInvalid("strided fixed input", [&] { vdsp::sinc_resample(strided, 1.0, 2); });
+    expectInvalid("strided fixed input", [&] { vdsp::sinc_interp(strided, 1.0, 2); });
     x.set_host_dirty(false);
     x.set_device_dirty();
-    expectInvalid("stale fixed input", [&] { vdsp::sinc_resample(x, 1.0, 2); });
+    expectInvalid("stale fixed input", [&] { vdsp::sinc_interp(x, 1.0, 2); });
 }
 
 template<typename T> void testAgainstReference(double tolerance) {
@@ -386,10 +386,10 @@ template<typename T> void testAgainstReference(double tolerance) {
             const auto rb = bufferOf<T>(ratios);
             for (auto pad : pads) {
                 const auto expected = reference(toDouble(xb), ratios, taps, pad);
-                const auto y = vdsp::sinc_resample(xb, rb, taps, pad);
+                const auto y = vdsp::sinc_interp(xb, rb, taps, pad);
                 check(static_cast<std::size_t>(y.width()) == expected.size(),
                       "output length matches reference");
-                check(vdsp::sinc_resample_output_length(rb) == expected.size(),
+                check(vdsp::sinc_interp_output_length(rb) == expected.size(),
                       "output_length helper matches output extent");
                 const double err = relativeRms(toDouble(y), expected);
                 worst = std::max(worst, err);
@@ -406,7 +406,7 @@ template<typename T> void testAgainstReference(double tolerance) {
         Halide::Runtime::Buffer<T> x1(1), r1(1);
         x1(0) = static_cast<T>(0.75);
         r1(0) = static_cast<T>(3.2);
-        const auto y1 = vdsp::sinc_resample(x1, r1, 16384, pad);
+        const auto y1 = vdsp::sinc_interp(x1, r1, 16384, pad);
         check(y1.width() == 4, "L=1 r=3.2 produces ceil(3.2)=4 samples");
         const auto exp1 = reference<T>({static_cast<double>(x1(0))}, {r1(0)}, 16384, pad);
         const double err = relativeRms(toDouble(y1), exp1);
@@ -423,8 +423,8 @@ template<typename T> void testMatchesFixedRate(double tolerance) {
     for (double rate : {0.625, 1.25, 1.5, 2.0}) {
         ratios.fill(static_cast<T>(rate));
         for (int taps : {2, 31, 64}) {
-            const auto variable = vdsp::sinc_resample(x, ratios, taps);
-            const auto fixed = vdsp::sinc_resample(x, rate, taps);
+            const auto variable = vdsp::sinc_interp(x, ratios, taps);
+            const auto fixed = vdsp::sinc_interp(x, rate, taps);
             check(relativeRms(toDouble(variable), toDouble(fixed)) < tolerance,
                   "dyadic rates agree across clocks");
         }
@@ -441,7 +441,7 @@ template<typename T> void testIdentityAndDc(double dcTol) {
 
     for (int taps : {16, 63, 64}) {
         for (auto pad : {vdsp::ZeroPad, vdsp::ClampPad, vdsp::ReflectPad, vdsp::CircularPad}) {
-            const auto y1 = vdsp::sinc_resample(xb, r1, taps, pad);
+            const auto y1 = vdsp::sinc_interp(xb, r1, taps, pad);
             check(y1.data() != xb.data() && !y1.device_dirty(), "output owns current host storage");
             bool exact1 = (y1.width() == 129);
             for (int i = 0; i < 129; ++i) {
@@ -449,7 +449,7 @@ template<typename T> void testIdentityAndDc(double dcTol) {
             }
             check(exact1, "ratio=1 reproduces input bit-exactly for odd/even taps");
 
-            const auto y2 = vdsp::sinc_resample(xb, r2, taps, pad);
+            const auto y2 = vdsp::sinc_interp(xb, r2, taps, pad);
             bool exact2 = (y2.width() == 258);
             for (int i = 0; i < 129; ++i) {
                 exact2 = exact2 && std::memcmp(&y2(2 * i), &xb(i), sizeof(T)) == 0;
@@ -463,7 +463,7 @@ template<typename T> void testIdentityAndDc(double dcTol) {
     dc.fill(static_cast<T>(0.37));
     const auto rSweep = bufferOf<T>(makeRatios<T>(97, 0));
     for (auto pad : {vdsp::ClampPad, vdsp::ReflectPad, vdsp::CircularPad}) {
-        const auto y = vdsp::sinc_resample(dc, rSweep, 64, pad);
+        const auto y = vdsp::sinc_interp(dc, rSweep, 64, pad);
         double worst = 0.0;
         for (int o = 0; o < y.width(); ++o) {
             worst = std::max(worst, std::abs(static_cast<double>(y(o)) - static_cast<double>(dc(0))));
@@ -475,21 +475,21 @@ template<typename T> void testIdentityAndDc(double dcTol) {
 template<typename T> void testLengthHelpers() {
     const auto ratios = makeRatios<T>(250, 0);
     const auto rb = bufferOf<T>(ratios);
-    const std::size_t totalOut = vdsp::sinc_resample_output_length(rb);
+    const std::size_t totalOut = vdsp::sinc_interp_output_length(rb);
     check(totalOut >= 1, "totalOut positive");
 
     // Check that the requested prefix is minimal.
     for (std::size_t m :
          {std::size_t{1}, std::size_t{2}, std::size_t{17}, totalOut / 2, totalOut - 1, totalOut}) {
         if (m == 0 || m > totalOut) continue;
-        const std::size_t lIn = vdsp::sinc_resample_input_length(rb, m);
+        const std::size_t lIn = vdsp::sinc_interp_input_length(rb, m);
         check(lIn >= 1 && lIn <= ratios.size(), "input_length within bounds");
 
         const int len = static_cast<int>(lIn);
-        check(vdsp::sinc_resample_output_length(rb.cropped(0, 0, len)) >= m,
+        check(vdsp::sinc_interp_output_length(rb.cropped(0, 0, len)) >= m,
               "prefix of input_length produces at least m outputs");
         if (len > 1) {
-            check(vdsp::sinc_resample_output_length(rb.cropped(0, 0, len - 1)) < m,
+            check(vdsp::sinc_interp_output_length(rb.cropped(0, 0, len - 1)) < m,
                   "input_length - 1 produces fewer than m outputs");
         }
     }
@@ -497,10 +497,10 @@ template<typename T> void testLengthHelpers() {
     if constexpr (std::is_same_v<T, double>) {
         Halide::Runtime::Buffer<double> r48to44(48000);
         r48to44.fill(44100.0 / 48000.0);
-        check(vdsp::sinc_resample_output_length(r48to44) == 44100,
+        check(vdsp::sinc_interp_output_length(r48to44) == 44100,
               "compensated double sum of 48000 * (44100/48000) gives exact 44100");
         // Output index 44099 lands at 44099 / 0.91875 = 47998.91, requiring 47999 input samples.
-        check(vdsp::sinc_resample_input_length(r48to44, 44100) == 47999,
+        check(vdsp::sinc_interp_input_length(r48to44, 44100) == 47999,
               "input_length for 44100 outputs at 44100/48000 gives minimal prefix 47999");
     }
 }
@@ -509,25 +509,25 @@ template<typename T> void testConcurrency() {
     const auto sig = makeSignal(512, 99);
     const auto xb = bufferOf<T>(sig);
     const auto rb = bufferOf<T>(makeRatios<T>(512, 0));
-    const auto ref32 = vdsp::sinc_resample(xb, rb, 32, vdsp::ReflectPad);
-    const auto ref64 = vdsp::sinc_resample(xb, rb, 64, vdsp::CircularPad);
+    const auto ref32 = vdsp::sinc_interp(xb, rb, 32, vdsp::ReflectPad);
+    const auto ref64 = vdsp::sinc_interp(xb, rb, 64, vdsp::CircularPad);
 
-    const auto table = vdsp::sinc_resample(xb, 1.25, 31);
-    const auto farrow = vdsp::sinc_resample(xb, std::sqrt(2.0), 32);
+    const auto table = vdsp::sinc_interp(xb, 1.25, 31);
+    const auto farrow = vdsp::sinc_interp(xb, std::sqrt(2.0), 32);
     std::atomic<bool> ok{true};
     std::vector<std::thread> threads;
     for (int tid = 0; tid < 4; ++tid) {
         threads.emplace_back([&, tid] {
             for (int iter = 0; iter < 6; ++iter) {
                 const bool use64 = ((tid + iter) % 2) == 0;
-                const auto fixed = use64 ? vdsp::sinc_resample(xb, 1.25, 31)
-                                         : vdsp::sinc_resample(xb, std::sqrt(2.0), 32);
+                const auto fixed = use64 ? vdsp::sinc_interp(xb, 1.25, 31)
+                                         : vdsp::sinc_interp(xb, std::sqrt(2.0), 32);
                 const auto &fixedRef = use64 ? table : farrow;
                 if (fixed.width() != fixedRef.width() ||
                     std::memcmp(fixed.data(), fixedRef.data(), sizeof(T) * fixed.width()))
                     ok = false;
-                const auto y = use64 ? vdsp::sinc_resample(xb, rb, 64, vdsp::CircularPad)
-                                     : vdsp::sinc_resample(xb, rb, 32, vdsp::ReflectPad);
+                const auto y = use64 ? vdsp::sinc_interp(xb, rb, 64, vdsp::CircularPad)
+                                     : vdsp::sinc_interp(xb, rb, 32, vdsp::ReflectPad);
                 const auto &ref = use64 ? ref64 : ref32;
                 if (y.width() != ref.width()) {
                     ok = false;
@@ -551,72 +551,72 @@ template<typename T> void testErrors() {
     x.fill(static_cast<T>(0.2));
     r.fill(static_cast<T>(1.0));
 
-    expectInvalid("taps=0 rejected", [&] { vdsp::sinc_resample(x, r, 0); });
-    expectInvalid("taps=1 rejected", [&] { vdsp::sinc_resample(x, r, 1); });
-    expectInvalid("taps>16384 rejected", [&] { vdsp::sinc_resample(x, r, 16385); });
+    expectInvalid("taps=0 rejected", [&] { vdsp::sinc_interp(x, r, 0); });
+    expectInvalid("taps=1 rejected", [&] { vdsp::sinc_interp(x, r, 1); });
+    expectInvalid("taps>16384 rejected", [&] { vdsp::sinc_interp(x, r, 16385); });
     expectInvalid("invalid padding rejected",
-                  [&] { vdsp::sinc_resample(x, r, 16, static_cast<vdsp::SincPadding>(99)); });
+                  [&] { vdsp::sinc_interp(x, r, 16, static_cast<vdsp::SincPadding>(99)); });
     expectInvalid("mismatched x/ratios length rejected", [&] {
         Halide::Runtime::Buffer<T> rShort(16);
         rShort.fill(static_cast<T>(1.0));
-        vdsp::sinc_resample(x, rShort, 16);
+        vdsp::sinc_interp(x, rShort, 16);
     });
     for (const T bad :
          {T{0}, T{-0.5}, std::numeric_limits<T>::quiet_NaN(), std::numeric_limits<T>::infinity()}) {
         auto invalid = r.copy();
         invalid(31) = bad;
-        expectInvalid("invalid ratio rejected", [&] { vdsp::sinc_resample(x, invalid, 16); });
+        expectInvalid("invalid ratio rejected", [&] { vdsp::sinc_interp(x, invalid, 16); });
         expectInvalid("output length checks ratios",
-                      [&] { vdsp::sinc_resample_output_length(invalid); });
+                      [&] { vdsp::sinc_interp_output_length(invalid); });
         expectInvalid("input length checks suffix",
-                      [&] { vdsp::sinc_resample_input_length(invalid, 1); });
+                      [&] { vdsp::sinc_interp_input_length(invalid, 1); });
     }
     expectInvalid("undefined signal rejected",
-                  [&] { vdsp::sinc_resample(Halide::Runtime::Buffer<T>{}, r, 16); });
+                  [&] { vdsp::sinc_interp(Halide::Runtime::Buffer<T>{}, r, 16); });
     expectInvalid("empty ratios rejected",
-                  [&] { vdsp::sinc_resample_output_length(Halide::Runtime::Buffer<T>(0)); });
+                  [&] { vdsp::sinc_interp_output_length(Halide::Runtime::Buffer<T>(0)); });
     expectInvalid("output overflow > INT32_MAX rejected", [&] {
         Halide::Runtime::Buffer<T> xSmall(4), rHuge(4);
         xSmall.fill(static_cast<T>(0.1));
         rHuge.fill(static_cast<T>(1e9));
-        vdsp::sinc_resample(xSmall, rHuge, 8);
+        vdsp::sinc_interp(xSmall, rHuge, 8);
     });
     expectInvalid("input length rejects overflow after the requested prefix", [&] {
         Halide::Runtime::Buffer<T> huge(2);
         huge(0) = 1;
         huge(1) = std::numeric_limits<T>::max();
-        vdsp::sinc_resample_input_length(huge, 1);
+        vdsp::sinc_interp_input_length(huge, 1);
     });
     expectInvalid("stale CPU signal rejected", [&] {
         auto stale = x.copy();
         stale.set_host_dirty(false);
         stale.set_device_dirty();
-        vdsp::sinc_resample(stale, r, 8);
+        vdsp::sinc_interp(stale, r, 8);
     });
     expectInvalid("non-zero min x rejected", [&] {
         Halide::Runtime::Buffer<T> shifted(32);
         shifted.fill(static_cast<T>(0.1));
         shifted.set_min(1);
-        vdsp::sinc_resample(shifted, r, 16);
+        vdsp::sinc_interp(shifted, r, 16);
     });
     expectInvalid("2D x rejected", [&] {
         Halide::Runtime::Buffer<T> x2d(32, 1);
         x2d.fill(static_cast<T>(0.1));
-        vdsp::sinc_resample(x2d, r, 16);
+        vdsp::sinc_interp(x2d, r, 16);
     });
     expectInvalid("device_dirty ratios rejected", [&] {
         Halide::Runtime::Buffer<T> rDirty(32);
         rDirty.fill(static_cast<T>(1.0));
         rDirty.set_host_dirty(false);
         rDirty.set_device_dirty();
-        vdsp::sinc_resample_output_length(rDirty);
+        vdsp::sinc_interp_output_length(rDirty);
     });
-    expectInvalid("input_length outputs=0 rejected", [&] { vdsp::sinc_resample_input_length(r, 0); });
+    expectInvalid("input_length outputs=0 rejected", [&] { vdsp::sinc_interp_input_length(r, 0); });
     expectInvalid("input_length outputs exceeding capacity rejected",
-                  [&] { vdsp::sinc_resample_input_length(r, 33); });
+                  [&] { vdsp::sinc_interp_input_length(r, 33); });
     if constexpr (std::is_same_v<T, double>) {
         expectInvalid("GPU double rejected",
-                      [&] { vdsp::sinc_resample(x, r, 16, vdsp::ZeroPad, vdsp::Backend::Cuda); });
+                      [&] { vdsp::sinc_interp(x, r, 16, vdsp::ZeroPad, vdsp::Backend::Cuda); });
     }
 }
 
@@ -637,14 +637,14 @@ int testGpu() {
                 const auto expected = reference(toDouble(x), ratios, taps, pad);
 
                 expectInvalid("GPU rejects implicit upload",
-                              [&] { vdsp::sinc_resample(x, r, taps, pad, backend); });
+                              [&] { vdsp::sinc_interp(x, r, taps, pad, backend); });
                 expectInvalid("fixed GPU rejects implicit upload",
-                              [&] { vdsp::sinc_resample(x, 1.25, taps, pad, backend); });
+                              [&] { vdsp::sinc_interp(x, 1.25, taps, pad, backend); });
                 if (x.copy_to_device(device)) {
                     throw std::runtime_error("GPU upload failed");
                 }
                 for (FixedRate rate : {FixedRate{147.0 / 160, 147, 160}, FixedRate{std::sqrt(2.0)}}) {
-                    auto fixed = vdsp::sinc_resample(x, rate.ratio, taps, pad, backend);
+                    auto fixed = vdsp::sinc_interp(x, rate.ratio, taps, pad, backend);
                     check(fixed.device_dirty() && fixed.raw_buffer()->device != 0,
                           "fixed output stays on GPU");
                     if (fixed.copy_to_host()) throw std::runtime_error("GPU download failed");
@@ -652,7 +652,7 @@ int testGpu() {
                               1e-4,
                           "GPU fixed rate matches reference");
                 }
-                auto y = vdsp::sinc_resample(x, r, taps, pad, backend);
+                auto y = vdsp::sinc_interp(x, r, taps, pad, backend);
                 check(y.device_dirty() && y.raw_buffer()->device != 0,
                       "GPU output stays device-resident");
                 check(static_cast<std::size_t>(y.width()) == expected.size(),

@@ -1,5 +1,5 @@
 // Each packed sequence must match a separate call, including padded samples.
-#include "vdsp/sinc_resample.hpp"
+#include "vdsp/sinc_interp.hpp"
 #include "vdsp/varlen.hpp"
 
 #include <HalideBuffer.h>
@@ -102,22 +102,22 @@ template<typename T> void testMatchesPerSequence(double tol) {
     for (int taps : {2, 31, 64, 128}) {
         for (auto pad : {vdsp::ZeroPad, vdsp::ClampPad, vdsp::ReflectPad, vdsp::CircularPad}) {
             for (double rate : {0.75, 1.25, std::sqrt(2.0)}) {
-                auto [fixed, starts] = vdsp::sinc_resample_varlen(xb, rate, taps, pad, indices);
+                auto [fixed, starts] = vdsp::sinc_interp_varlen(xb, rate, taps, pad, indices);
                 if (pad == vdsp::ZeroPad) {
-                    const auto implicit = vdsp::sinc_resample_varlen(xb, rate, taps, indices);
+                    const auto implicit = vdsp::sinc_interp_varlen(xb, rate, taps, indices);
                     check(implicit.second == starts && maxAbsDiff(fixed, implicit.first) == 0,
                           "fixed default padding is zero");
                 }
                 auto seq = vdsp::unpack_varlen(std::move(fixed), starts);
                 check(seq.size() == signals.size(), "fixed unpacked count");
                 for (std::size_t c = 0; c < seq.size(); ++c) {
-                    const auto solo = vdsp::sinc_resample(signals[c], rate, taps, pad);
+                    const auto solo = vdsp::sinc_interp(signals[c], rate, taps, pad);
                     check(maxAbsDiff(seq[c], solo) <= tol, "isolated fixed sequence");
                 }
             }
-            auto [yb, outIndices] = vdsp::sinc_resample_varlen(xb, rb, taps, pad, indices);
+            auto [yb, outIndices] = vdsp::sinc_interp_varlen(xb, rb, taps, pad, indices);
             if (pad == vdsp::ZeroPad) {
-                const auto implicit = vdsp::sinc_resample_varlen(xb, rb, taps, indices);
+                const auto implicit = vdsp::sinc_interp_varlen(xb, rb, taps, indices);
                 check(implicit.second == outIndices && maxAbsDiff(yb, implicit.first) == 0,
                       "variable default padding is zero");
             }
@@ -125,7 +125,7 @@ template<typename T> void testMatchesPerSequence(double tol) {
             check(unpacked.size() == signals.size(), "unpacked count matches batch size");
             if (unpacked.size() != signals.size()) continue;
             for (std::size_t c = 0; c < signals.size(); ++c) {
-                const auto solo = vdsp::sinc_resample(signals[c], ratiosBatch[c], taps, pad);
+                const auto solo = vdsp::sinc_interp(signals[c], ratiosBatch[c], taps, pad);
                 check(unpacked[c].width() == solo.width(), "per-sequence output length matches");
                 check(maxAbsDiff(unpacked[c], solo) <= tol,
                       "varlen sequence matches independent single-sequence call");
@@ -140,34 +140,34 @@ template<typename T> void testErrors() {
     r.fill(static_cast<T>(1.0));
 
     expectInvalid("combined fixed overflow before allocation",
-                  [&] { vdsp::sinc_resample_varlen(x, 60000000.0, 16, {0, 20}); });
+                  [&] { vdsp::sinc_interp_varlen(x, 60000000.0, 16, {0, 20}); });
     expectInvalid("fixed duplicate sequence starts",
-                  [&] { vdsp::sinc_resample_varlen(x, 1.5, 16, {0, 5, 5}); });
-    expectInvalid("empty indices rejected", [&] { vdsp::sinc_resample_varlen(x, r, 16, {}); });
+                  [&] { vdsp::sinc_interp_varlen(x, 1.5, 16, {0, 5, 5}); });
+    expectInvalid("empty indices rejected", [&] { vdsp::sinc_interp_varlen(x, r, 16, {}); });
     expectInvalid("non-zero first index rejected",
-                  [&] { vdsp::sinc_resample_varlen(x, r, 16, {2, 10}); });
+                  [&] { vdsp::sinc_interp_varlen(x, r, 16, {2, 10}); });
     expectInvalid("non-increasing indices rejected",
-                  [&] { vdsp::sinc_resample_varlen(x, r, 16, {0, 15, 15}); });
+                  [&] { vdsp::sinc_interp_varlen(x, r, 16, {0, 15, 15}); });
     expectInvalid("decreasing indices rejected",
-                  [&] { vdsp::sinc_resample_varlen(x, r, 16, {0, 20, 10}); });
-    expectInvalid("index >= length rejected", [&] { vdsp::sinc_resample_varlen(x, r, 16, {0, 40}); });
+                  [&] { vdsp::sinc_interp_varlen(x, r, 16, {0, 20, 10}); });
+    expectInvalid("index >= length rejected", [&] { vdsp::sinc_interp_varlen(x, r, 16, {0, 40}); });
     expectInvalid("mismatched x/ratios length rejected", [&] {
         Halide::Runtime::Buffer<T> rShort(20);
         rShort.fill(static_cast<T>(1.0));
-        vdsp::sinc_resample_varlen(x, rShort, 16, {0, 10});
+        vdsp::sinc_interp_varlen(x, rShort, 16, {0, 10});
     });
-    expectInvalid("taps=1 rejected", [&] { vdsp::sinc_resample_varlen(x, r, 1, {0, 10}); });
+    expectInvalid("taps=1 rejected", [&] { vdsp::sinc_interp_varlen(x, r, 1, {0, 10}); });
     expectInvalid("combined output overflow rejected before allocation", [&] {
         Halide::Runtime::Buffer<T> huge(40);
         huge.fill(T{60000000});
-        vdsp::sinc_resample_varlen(x, huge, 16, {0, 20});
+        vdsp::sinc_interp_varlen(x, huge, 16, {0, 20});
     });
     expectInvalid("oversized index rejected before narrowing", [&] {
-        vdsp::sinc_resample_varlen(x, r, 16, {0, std::numeric_limits<std::size_t>::max()});
+        vdsp::sinc_interp_varlen(x, r, 16, {0, std::numeric_limits<std::size_t>::max()});
     });
     if constexpr (std::is_same_v<T, double>) {
         expectInvalid("GPU double rejected", [&] {
-            vdsp::sinc_resample_varlen(x, r, 16, vdsp::ZeroPad, {0, 10}, vdsp::Backend::Cuda);
+            vdsp::sinc_interp_varlen(x, r, 16, vdsp::ZeroPad, {0, 10}, vdsp::Backend::Cuda);
         });
     }
 }
@@ -199,18 +199,18 @@ int testGpu() {
         for (auto pad : {vdsp::ZeroPad, vdsp::ClampPad, vdsp::ReflectPad, vdsp::CircularPad}) {
             for (double rate : {1.25, std::sqrt(2.0)}) {
                 auto [fixed, starts] =
-                    vdsp::sinc_resample_varlen(xbGpu, rate, 64, pad, indices, backend);
+                    vdsp::sinc_interp_varlen(xbGpu, rate, 64, pad, indices, backend);
                 check(fixed.device_dirty() && fixed.raw_buffer()->device != 0,
                       "fixed packed output stays on device");
                 if (fixed.copy_to_host()) throw std::runtime_error("GPU download failed");
                 for (std::size_t c = 0; c < starts.size(); ++c) {
-                    const auto ref = vdsp::sinc_resample(hostSignals[c], rate, 64, pad);
+                    const auto ref = vdsp::sinc_interp(hostSignals[c], rate, 64, pad);
                     for (int i = 0; i < ref.width(); ++i)
                         check(std::abs(fixed(static_cast<int>(starts[c]) + i) - ref(i)) < 1e-4,
                               "GPU fixed packed result matches CPU");
                 }
             }
-            auto [ybGpu, outIndices] = vdsp::sinc_resample_varlen(xbGpu, rb, 64, pad, indices, backend);
+            auto [ybGpu, outIndices] = vdsp::sinc_interp_varlen(xbGpu, rb, 64, pad, indices, backend);
             check(ybGpu.device_dirty() && ybGpu.raw_buffer()->device != 0,
                   "GPU varlen output stays on device");
             auto unpackedGpu = vdsp::unpack_varlen(std::move(ybGpu), outIndices);
@@ -221,7 +221,7 @@ int testGpu() {
                     throw std::runtime_error("GPU download failed");
                 }
                 const auto cpuRef =
-                    vdsp::sinc_resample(hostSignals[c], ratiosBatch[c], 64, pad, vdsp::Backend::Cpu);
+                    vdsp::sinc_interp(hostSignals[c], ratiosBatch[c], 64, pad, vdsp::Backend::Cpu);
                 check(unpackedGpu[c].width() == cpuRef.width(), "GPU varlen sequence length");
                 check(maxAbsDiff(unpackedGpu[c], cpuRef) < 1e-4, "GPU varlen matches CPU solo");
             }

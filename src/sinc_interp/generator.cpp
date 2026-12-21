@@ -1,10 +1,10 @@
 #include "pipeline.hpp"
 
 namespace {
-namespace sinc = vdsp::detail::sinc_resample;
+namespace sinc = vdsp::detail::sinc_interp;
 using sinc::Mode;
 
-class SincResampleGenerator : public Halide::Generator<SincResampleGenerator> {
+class SincInterpGenerator : public Halide::Generator<SincInterpGenerator> {
 public:
     GeneratorParam<Halide::Type> sample_type{"sample_type", Halide::Float(32)};
     GeneratorParam<Mode> mode{
@@ -70,4 +70,4 @@ private:
 };
 }  // namespace
 
-HALIDE_REGISTER_GENERATOR(SincResampleGenerator, vdsp_sinc_resample)
+HALIDE_REGISTER_GENERATOR(SincInterpGenerator, vdsp_sinc_interp)
