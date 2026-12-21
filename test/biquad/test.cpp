@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -253,7 +254,7 @@ void testSweepCutoff(double sf, double tolerance, const char *label) {
 }
 
 // varlen: sequences are filtered independently from zero state, and the chunk
-// grid restarts at every sequence boundary.
+// grid stays aligned to the start of the packed signal.
 template<typename T>
 void testVarlen(double sf, double tolerance, const char *label) {
     const double Q = 1.0 / std::sqrt(2.0);
@@ -344,7 +345,8 @@ void testInPlace(double sf, const char *label) {
         auto cutoffBuffer = toBuffer(cutoff);
         vdsp::biquad_<T>(buffer, cutoffBuffer, sf, Q, chunk, HighPass);
         const auto got = toVector(buffer);
-        check(got == expected, std::string(label) + " in-place fixed chunk=" +
+        check(std::memcmp(got.data(), expected.data(), n * sizeof(T)) == 0,
+              std::string(label) + " in-place fixed chunk=" +
                                    std::to_string(chunk));
     }
 
@@ -354,7 +356,20 @@ void testInPlace(double sf, const char *label) {
     auto buffer = toBuffer(signal);
     auto cutoffBuffer = toBuffer(cutoff);
     vdsp::biquad_varlen_<T>(buffer, cutoffBuffer, sf, Q, indices, 256, LowPass);
-    check(toVector(buffer) == expectedVar, std::string(label) + " in-place varlen");
+    check(std::memcmp(buffer.data(), expectedVar.data(), n * sizeof(T)) == 0,
+          std::string(label) + " in-place varlen");
+
+    // Chunk-aligned sequence starts (numCross == 0) exercise the direct/gather
+    // fast path in both allocating and in-place entry points.
+    const std::vector<size_t> aligned = {0, 1024, 3072};
+    auto expectedAligned = toVector(vdsp::biquad_varlen<T>(toBuffer(signal), toBuffer(cutoff), sf,
+                                                           Q, aligned, 256, LowPass));
+    auto alignedBuffer = toBuffer(signal);
+    auto *data = alignedBuffer.data();
+    auto &result = vdsp::biquad_varlen_<T>(alignedBuffer, cutoffBuffer, sf, Q, aligned, 256, LowPass);
+    check(&result == &alignedBuffer && result.data() == data &&
+          std::memcmp(data, expectedAligned.data(), n * sizeof(T)) == 0,
+          std::string(label) + " in-place varlen aligned (numCross == 0)");
 }
 
 // Static response sanity checks: a lowpass keeps DC, a highpass removes it.
@@ -408,6 +423,47 @@ void testDegenerateShapes(double sf, const char *label) {
     }
 }
 
+// Exercise every short recurrence tail, non-power-of-two chunk lookup,
+// consecutive resets and a crossing in the final partial chunk.
+template<typename T>
+void testChunkTails(double sf, double tolerance) {
+    // Four complete log tiles followed by one valid sample.
+    const auto shortSignal = makeSignal<T>(257, 0.25, 12);
+    const auto shortCut = makeCutoff<T>(257, 350.0, 5000.0, true);
+    const auto out = vdsp::biquad(toBuffer(shortSignal), toBuffer(shortCut), sf, 0.707, 256, LowPass);
+    const auto ref = reference(toDouble(shortSignal), toDouble(shortCut), sf, 0.707, 256, LowPass);
+    check(relativeRms(ref, toVector(out)) < tolerance, "one-sample final chunk vs serial");
+
+    // Multiplying the raw controls would overflow before reaching the small
+    // values. The floor and exponent sum give a geometric mean of 1 kHz.
+    std::vector<T> wide(256);
+    for (size_t i = 0; i < wide.size(); ++i)
+        wide[i] = static_cast<T>(i % 64 < 32 ? 1e36 : 1e-35);
+    const auto wideSignal = makeSignal<T>(wide.size(), 0.25, 12);
+    const auto wideOut = vdsp::biquad(toBuffer(wideSignal), toBuffer(wide), sf, 0.707, 128, LowPass);
+    const auto wideRef = reference(toDouble(wideSignal), toDouble(wide), sf, 0.707, 128, LowPass);
+    check(relativeRms(wideRef, toVector(wideOut)) < tolerance, "wide cutoff range vs serial");
+
+    const auto signal = makeSignal<T>(259, 0.25, 12);
+    const auto cutoff = makeCutoff<T>(signal.size(), 350.0, 5000.0, true);
+    const auto cut = toBuffer(cutoff);
+    const std::vector<size_t> indices{0, 1, 2, 6, 7, 10, 13, 113, 255, 257, 258};
+    for (size_t chunk : {1, 2, 3, 4, 5, 6, 7, 9, 13, 31, 128, 258, 259}) {
+        auto x = toBuffer(signal);
+        const auto fixed = vdsp::biquad(x, cut, sf, 0.707, chunk, HighPass);
+        vdsp::biquad_(x, cut, sf, 0.707, chunk, HighPass);
+        check(toVector(x) == toVector(fixed), "fixed chunk tail in-place parity");
+
+        x = toBuffer(signal);
+        const auto packed = vdsp::biquad_varlen(x, cut, sf, 0.707, indices, chunk, LowPass);
+        vdsp::biquad_varlen_(x, cut, sf, 0.707, indices, chunk, LowPass);
+        check(toVector(x) == toVector(packed), "packed chunk tail in-place parity");
+        const auto expected = reference(toDouble(signal), toDouble(cutoff), sf, 0.707,
+                                        chunk, LowPass, indices);
+        check(relativeRms(expected, toVector(x)) < tolerance, "packed chunk tail vs serial");
+    }
+}
+
 // Argument validation.
 template<typename T>
 void testInvalidArguments() {
@@ -457,6 +513,13 @@ void testInvalidArguments() {
               vdsp::biquad<T>(toBuffer(signal), bad, sf, Q, 64, LowPass);
           }),
           "NaN cutOff throws");
+
+    check(throwsInvalid([&] {
+              auto bad = toBuffer(cutoff);
+              bad(99) = std::numeric_limits<T>::infinity();
+              vdsp::biquad<T>(toBuffer(signal), bad, sf, Q, 64, LowPass);
+          }),
+          "infinite cutOff at the end throws");
 
     std::vector<size_t> badFirst = {1, 50};
     check(throwsInvalid([&] {
@@ -638,11 +701,14 @@ int testGpu() {
         const auto signal = makeSignal<float>(4099, 0.25, 92);
         const auto cutoff = makeCutoff<float>(4099, 200.0, 3000.0, true);
         for (const auto &indices : {std::vector<std::size_t>{0},
+                std::vector<std::size_t>{0, 64, 1024, 4096},
                 std::vector<std::size_t>{0, 1, 2, 31, 64, 65, 1024, 4098}}) {
             auto x = toBuffer(signal), cut = toBuffer(cutoff);
             if (x.copy_to_device(device)) throw std::runtime_error("GPU upload failed");
             auto out = vdsp::biquad_varlen(x, cut, sf, Q, indices, 64, LowPass, backend);
-            check(out.device_dirty(), "GPU varlen remains device-resident");
+            check(out.device_dirty() && out.raw_buffer()->device != 0 &&
+                  out.dimensions() == 1 && out.dim(0).extent() == 4099 &&
+                  out.dim(0).stride() == 1, "GPU varlen resident output shape");
             if (out.copy_to_host()) throw std::runtime_error("GPU download failed");
             auto expected = reference(toDouble(signal), toDouble(cutoff), sf, Q, 64, LowPass, indices);
             check(relativeRms(expected, toVector(out)) < 1e-4, "GPU varlen vs serial");
@@ -686,6 +752,7 @@ int main(int argc, char **argv) {
     run("f64 varlen many resets", [&] { testVarlenManyResets<double>(sf, 1e-12, "f64"); });
     run("f64 varlen per sequence", [&] { testVarlenMatchesPerSequence<double>(sf, 1e-12, "f64"); });
     run("f64 in place", [&] { testInPlace<double>(sf, "f64"); });
+    run("f64 chunk tails", [&] { testChunkTails<double>(sf, 1e-12); });
     run("f64 dc gain", [&] { testDcGain<double>(sf, "f64"); });
     run("f64 degenerate shapes", [&] { testDegenerateShapes<double>(sf, "f64"); });
 
@@ -696,6 +763,7 @@ int main(int argc, char **argv) {
     run("f32 varlen many resets", [&] { testVarlenManyResets<float>(sf, 1e-6, "f32"); });
     run("f32 varlen per sequence", [&] { testVarlenMatchesPerSequence<float>(sf, 1e-6, "f32"); });
     run("f32 in place", [&] { testInPlace<float>(sf, "f32"); });
+    run("f32 chunk tails", [&] { testChunkTails<float>(sf, 1e-6); });
     run("f32 dc gain", [&] { testDcGain<float>(sf, "f32"); });
     run("f32 degenerate shapes", [&] { testDegenerateShapes<float>(sf, "f32"); });
 

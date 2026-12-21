@@ -9,11 +9,13 @@ public:
     Input<Buffer<int32_t>> chunkStart{"chunkStart", 1}, chunkLen{"chunkLen", 1};
     Input<Buffer<uint8_t>> chunkReset{"chunkReset", 1};
     Input<Buffer<int32_t>> crossIndex{"crossIndex", 1}, pieceStart{"pieceStart", 1},
-        pieceLen{"pieceLen", 1}, pieceZero{"pieceZero", 1}, pieceChunk{"pieceChunk", 1},
-        crossLastPiece{"crossLastPiece", 1}, samplePiece{"samplePiece", 1},
-        samplePieceOff{"samplePieceOff", 1};
+        pieceLen{"pieceLen", 1}, crossChunk{"crossChunk", 1},
+        crossLastPiece{"crossLastPiece", 1};
+    Input<Buffer<int32_t>> crossPiece{"crossPiece", 2};
     Input<double> sf{"sf"}, Q{"Q"};
-    Input<int32_t> chunkSize{"chunkSize"}, numChunks{"numChunks"},
+    Input<int32_t> chunkSize{"chunkSize"};
+    Input<uint32_t> chunkMagic{"chunkMagic"};
+    Input<int32_t> chunkShift{"chunkShift"}, numChunks{"numChunks"},
         numCross{"numCross"}, numPieces{"numPieces"}, biquadType{"biquadType"};
     Output<Buffer<>> output{"output"};
 
@@ -29,17 +31,17 @@ public:
         in.x = x; in.cutOff = cutOff;
         in.chunkStart = chunkStart; in.chunkLen = chunkLen;
         in.chunkReset = chunkReset; in.crossIndex = crossIndex;
-        in.pieceStart = pieceStart; in.pieceLen = pieceLen; in.pieceZero = pieceZero;
-        in.pieceChunk = pieceChunk; in.crossLastPiece = crossLastPiece;
-        in.samplePiece = samplePiece; in.samplePieceOff = samplePieceOff;
+        in.pieceStart = pieceStart; in.pieceLen = pieceLen;
+        in.crossChunk = crossChunk; in.crossLastPiece = crossLastPiece;
+        in.crossPiece = crossPiece;
+        in.chunkMagic = chunkMagic; in.chunkShift = chunkShift;
         in.sf = sf; in.Q = Q; in.chunkSize = chunkSize; in.numChunks = numChunks;
         in.numCross = numCross; in.numPieces = numPieces; in.biquadType = biquadType;
-        auto graph = vdsp::detail::buildAlgorithm<T, AccT, Varlen, Gather>(in);
+        auto graph = vdsp::detail::buildAlgorithm<T, AccT, Varlen, Gather>(get_target(), in);
         if (get_target().has_gpu_feature())
-            vdsp::detail::scheduleGpu<T, AccT, Varlen, Gather>(graph);
-        else vdsp::detail::scheduleCpu<T, AccT, Varlen, Gather>(graph);
-        if constexpr (Gather) output = graph.out;
-        else output = graph.yc;
+            vdsp::detail::scheduleGpu<T, AccT, Varlen, Gather>(graph, get_target());
+        else vdsp::detail::scheduleCpu<T, AccT, Varlen, Gather>(graph, get_target());
+        output = graph.out;
     }
 
     template<typename T, typename AccT>
