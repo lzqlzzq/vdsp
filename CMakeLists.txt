@@ -26,7 +26,19 @@ include(CTest)
 option(WITH_SERIALIZATION "Build Halide serialization support" OFF)
 option(WITH_PYTHON_BINDINGS "Build Halide Python bindings" OFF)
 set(Halide_WASM_BACKEND OFF CACHE STRING "Halide WebAssembly testing backend")
-add_subdirectory(3rdparty/Halide EXCLUDE_FROM_ALL)
+block(SCOPE_FOR VARIABLES)
+    if(NOT WIN32)
+        # Halide compiles embedded runtime bitcode with a custom Clang command
+        # that uses the C launcher but ignores normal target compile options.
+        set(Halide_CCACHE_BUILD OFF CACHE BOOL "Build Halide with ccache")
+        set(runtime_launcher "${CMAKE_CURRENT_BINARY_DIR}/cmake/halide_runtime_prefix_map.sh")
+        configure_file(cmake/halide_runtime_prefix_map.sh "${runtime_launcher}" COPYONLY
+            FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+        list(PREPEND CMAKE_C_COMPILER_LAUNCHER
+            "${runtime_launcher}" "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.")
+    endif()
+    add_subdirectory(3rdparty/Halide EXCLUDE_FROM_ALL)
+endblock()
 
 add_library(vdsp SHARED src/runtime/runtime.cpp)
 add_library(vdsp::vdsp ALIAS vdsp)
@@ -53,7 +65,8 @@ foreach(backend IN LISTS VDSP_GPU_BACKENDS)
     endif()
 endforeach()
 if(NOT MSVC)
-    target_compile_options(vdsp PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(vdsp PRIVATE -Wall -Wextra -Wpedantic
+        "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.")
 endif()
 include(cmake/VdspOperators.cmake)
 add_subdirectory(src/biquad)

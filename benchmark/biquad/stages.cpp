@@ -7,25 +7,26 @@
 // several pipelines that stop at successive stages, so the difference of the
 // wall times attributes time to:
 //
-//   coefficient design : meanLog + coef (logmeanexp + RBJ, one trig pass/chunk)
+//   meanLog            : SIMD mantissa products and exponent sums plus a scalar tail
+//   coefficient design : coef (RBJ, one trig pass/chunk)
 //   stage 1 chunk map  : chunkQ + chunkM (terminal state q, M = A^len)
 //   stage 2 scan       : chunkState (serial affine scan across chunks)
-//   stage 3 rerun      : g + yc (serial filter per chunk from the exact state)
+//   stage 3 rerun      : yc (serial filter per chunk from the exact state)
 //   gather             : out (chunk-major -> sample order)
 //
-// The "stop" variants write their stage output to a real buffer, but that is
-// either C-sized (small) or exactly the buffer the full pipeline produces
-// anyway, so the differences are a fair attribution.
+// These are differences of independently timed cumulative pipelines.
+// Noise and different output layouts can produce negative differences.
 
 #include "vdsp/biquad.hpp"
 #include "biquad/pipeline.hpp"
+#include "biquad/parameters.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <random>
-#include <string>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -85,31 +86,27 @@ int main() {
     Halide::Func scanSink("scanSink");
     scanSink(c) = chunkMapSink(c) + graph.chunkState(c)[0] + graph.chunkState(c)[1];
 
-    struct Variant {
-        Halide::Callable callable;
-        bool is2d = false;
-    };
-    auto compileVariant = [&](Halide::Func f, bool is2d) {
-        Variant v;
-        v.callable = f.compile_to_callable(args);
-        v.is2d = is2d;
-        return v;
-    };
-    Variant vMeanLog = compileVariant(graph.meanLog, false);
-    Variant vCoef = compileVariant(coefSink, false);
-    Variant vChunkMap = compileVariant(chunkMapSink, false);
-    Variant vScan = compileVariant(scanSink, false);
-    Variant vYc = compileVariant(graph.yc, true);
-    Variant vOut = compileVariant(graph.out, false);
+    const auto vMeanLog = graph.meanLog.compile_to_callable(args);
+    const auto vCoef = coefSink.compile_to_callable(args);
+    const auto vChunkMap = chunkMapSink.compile_to_callable(args);
+    const auto vScan = scanSink.compile_to_callable(args);
+    const auto vYc = graph.yc.compile_to_callable(args);
+    const auto vOut = graph.out.compile_to_callable(args);
 
     const int reps = 60;
-    auto timeVariant = [&](const Variant &variant, Halide::Runtime::Buffer<double> &out,
+    auto timeVariant = [&](const Halide::Callable &variant, Halide::Runtime::Buffer<double> &out,
                            int32_t chunkSize, int32_t numChunks,
                            const Halide::Runtime::Buffer<int32_t> &start,
                            const Halide::Runtime::Buffer<int32_t> &len) {
+        const auto divider = vdsp::detail::chunkDivider(chunkSize);
+        Halide::Runtime::Buffer<uint8_t> reset(numChunks);
+        reset.fill(0);
+        reset.set_host_dirty();
         auto call = [&]() {
-            variant.callable(bx, bc, start, len, kSf, 1.0 / std::sqrt(2.0), chunkSize,
-                             numChunks, static_cast<int32_t>(vdsp::LowPass), out);
+            const int status = variant(bx, bc, start, len, reset, kSf, 1.0 / std::sqrt(2.0),
+                                       chunkSize, divider.magic, divider.shift, numChunks,
+                                       static_cast<int32_t>(vdsp::LowPass), out);
+            if (status != 0) throw std::runtime_error("biquad stage execution failed");
         };
         call();  // warm up
         const auto a = Clock::now();
@@ -122,7 +119,7 @@ int main() {
 
     std::printf("60 s mono @ 48 kHz, cutoff sweep 20 Hz -> 2 kHz, Q = 0.707, "
                 "mean of %d runs, differences of cumulative variants\n\n", reps);
-    std::printf("%8s %8s %8s %8s %8s %8s %8s | %8s %8s %8s\n", "chunk", "coef", "stage1",
+    std::printf("%8s %8s %8s %8s %8s %8s %8s %8s | %8s %8s %8s\n", "chunk", "meanLog", "coef", "stage1",
                 "scan", "stage3", "gather", "sum", "stagesum", "library", "valid.");
     for (size_t chunkSizeRequest : {size_t(128), size_t(256), size_t(1024), size_t(4096)}) {
         const int32_t chunkSize = static_cast<int32_t>(
@@ -137,8 +134,10 @@ int main() {
             len(k) = std::min<int32_t>(chunkSize, N - begin);
         }
 
+        start.set_host_dirty();
+        len.set_host_dirty();
         Halide::Runtime::Buffer<double> cOut(numChunks);
-        Halide::Runtime::Buffer<double> ycOut(numChunks, chunkSize);
+        Halide::Runtime::Buffer<double> ycOut(chunkSize, numChunks);
         Halide::Runtime::Buffer<double> nOut(N);
 
         const double tMeanLog =
@@ -151,6 +150,10 @@ int main() {
             timeVariant(vScan, cOut, chunkSize, numChunks, start, len);
         const double tYc = timeVariant(vYc, ycOut, chunkSize, numChunks, start, len);
         const double tOut = timeVariant(vOut, nOut, chunkSize, numChunks, start, len);
+
+        if (!std::equal(nOut.data(), nOut.data() + N, ycOut.data())) {
+            throw std::runtime_error("biquad gather changed the chunk output");
+        }
 
         StageTimes times;
         times.coefficientDesign = tCoef - tMeanLog;
@@ -181,24 +184,20 @@ int main() {
         // Host-side cutOff validation scan alone (finite && > 0), to size the
         // O(N) validation cost that happens outside the Halide pipeline.
         auto validationScan = [&]() {
-            volatile int bad = 0;
-            for (size_t i = 0; i < kNumSamples; ++i) {
-                const double v = cut[i];
-                bad += (!std::isfinite(v) || v <= 0.0);
-            }
-            return bad;
+            return vdsp::detail::invalidCutOffCount(bc.data(), N);
         };
-        validationScan();
+        volatile int sink = validationScan();
         const auto va = Clock::now();
         for (int r = 0; r < reps; ++r) {
-            (void)validationScan();
+            sink = validationScan();
         }
+        (void)sink;
         const auto vb = Clock::now();
         const double tValidation = elapsedMs(va, vb) / reps;
 
         const double pct = 100.0 / std::max(times.total, 1e-9);
-        std::printf("%8d %8.2f(%4.1f%%) %7.2f %7.2f %7.2f %7.2f %7.2f | %6.2f %6.2f %6.2f\n",
-                    static_cast<int>(chunkSizeRequest),
+        std::printf("%8d %8.2f %8.2f(%4.1f%%) %7.2f %7.2f %7.2f %7.2f %7.2f | %6.2f %6.2f %6.2f\n",
+                    static_cast<int>(chunkSizeRequest), tMeanLog,
                     times.coefficientDesign, times.coefficientDesign * pct, times.chunkMap,
                     times.scan, times.rerun, times.gather, times.total, stageSum, tLibrary,
                     tValidation);

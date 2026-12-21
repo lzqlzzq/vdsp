@@ -2,9 +2,7 @@
 
 // Internal pipeline graph for vdsp::biquad (not part of the public API).
 //
-// The same graph is used by the AOT Generator, the JIT adapter, by the
-// stage-timing benchmark and by the Metal benchmark, so the algorithm can
-// never drift between them.
+// The AOT Generator, JIT adapter and stage benchmark use this graph.
 //
 // The file is split into two halves, following Halide's algorithm/schedule
 // separation:
@@ -67,6 +65,50 @@ inline Expr D(double v) {
     return Expr(v);
 }
 
+// Reduce positive normal binary64 values to m * 2^e, with
+// 1/sqrt(2) <= m <= sqrt(2). The remaining log is 2*atanh(u).
+// The omitted tail is bounded by 2*|u|^21 / (21*(1-u*u)).
+inline Expr fastLnPositiveF64(Expr x, Expr exponentOffset = 0) {
+    const Expr floor = D(1e-30);
+    const Expr raw = select(x < floor, reinterpret<uint64_t>(floor), reinterpret<uint64_t>(x));
+    const Expr bits = raw + Expr(uint64_t{0x00095f619980c433});
+    const Expr e = cast<int32_t>(cast<uint32_t>(bits >> 52)) - 1023;
+    const Expr m = reinterpret<double>((bits & Expr(uint64_t{0x000fffffffffffff})) +
+                                       Expr(uint64_t{0x3fe6a09e667f3bcd}));
+    const Expr u = (m - D(1.0)) / (m + D(1.0));
+    const Expr w = u * u;
+    // Estrin's scheme for the degree-9 polynomial in w = u^2:
+    //   poly = sum_{k=0..9} w^k / (2k+1),  log(m) = 2*atanh(u) = (2u) * poly.
+    // The binary tree keeps the FMA dependency chain much shorter than the
+    // 10-deep serial Horner loop it replaces.
+    const Expr w2 = w * w, w4 = w2 * w2, w8 = w4 * w4;
+    const Expr even = (D(1.0) + w2 * D(1.0 / 5)) + w4 * (D(1.0 / 9) + w2 * D(1.0 / 13)) +
+                      w8 * D(1.0 / 17);
+    const Expr odd = (D(1.0 / 3) + w2 * D(1.0 / 7)) + w4 * (D(1.0 / 11) + w2 * D(1.0 / 15)) +
+                     w8 * D(1.0 / 19);
+    const Expr poly = even + w * odd;
+    // Keep the exponent products separate to avoid folding the split constant.
+    const Expr ln2_hi = D(0x1.62e42fefa0000p-1);
+    const Expr ln2_lo = D(0x1.cf79abc9e3b3ap-40);
+    const Expr ed = cast<double>(e + exponentOffset);
+    return strict_float(ed * ln2_hi + ed * ln2_lo) + (u + u) * poly;
+}
+
+inline Expr chunkQuotient(Expr n, Expr magic, Expr shift, const Target &target) {
+    const Expr a = cast<uint32_t>(n);
+    Expr high;
+    if (target.has_gpu_feature()) {
+        // Four 16-bit products keep device arithmetic in 32 bits.
+        const Expr al = a & 65535, ah = a >> 16;
+        const Expr bl = magic & 65535, bh = magic >> 16;
+        const Expr cross = ah * bl + ((al * bl) >> 16);
+        high = ah * bh + (cross >> 16) + (((cross & 65535) + al * bh) >> 16);
+    } else {
+        high = cast<uint32_t>((cast<uint64_t>(a) * cast<uint64_t>(magic)) >> 32);
+    }
+    return select(magic == 0, n, cast<int32_t>(high >> cast<uint32_t>(shift)));
+}
+
 template<typename T>
 struct HalideScalarType;
 template<>
@@ -82,36 +124,36 @@ struct HalideScalarType<double> {
     }
 };
 
+inline constexpr int logTile = 64;
+
 struct PipelineGraph {
     // ---- algorithm Funcs -------------------------------------------------
-    Func meanLog;     // per-chunk logmeanexp of the cutoff (double, host)
+    Func logLanes{"logLanes"}, pieceLogLanes{"pieceLogLanes"};
+    Func tileLog{"tileLog"}, pieceTileLog{"pieceTileLog"};
+    Func meanLog;     // per-chunk sum of logs of the cutoff (double, host)
     Func coef;        // per-chunk RBJ coefficients (double, host), (b0,b1,b2,a1,a2)
     Func coefF;       // coef rounded to AccT (device-facing)
     Func chunkQ;      // per-chunk zero-state terminal state q (AccT)
     Func chunkM;      // per-chunk M = A^len in the Chebyshev basis (double, host)
     Func chunkState;  // chunk boundary states from the affine scan (double, host)
     Func chunkStateF; // chunkState rounded to AccT (device-facing)
-    Func g;           // per-chunk filter state before each sample (AccT)
     Func yc;          // chunk-major output (T)
-    Func out;         // final sample-order output (Gather mode only)
+    Func out;         // final sample-order output
     // varlen crossing pieces:
-    Func meanLogPiece;  // per-piece logmeanexp (double, host)
+    Func meanLogPiece;  // per-piece sum of logs (double, host)
     Func pieceCoef;     // per-piece coefficients (double, host)
     Func pieceCoefF;    // pieceCoef rounded to AccT (device-facing)
     Func crossQ;        // terminal state of the last piece of a crossing chunk (AccT)
-    Func pieceState;    // filter state before each piece sample (AccT)
-    Func pieceOut;      // per-piece output (T)
+    Func crossOut;      // one output row per crossing chunk
 
     // pure variables (stored so the schedule functions can use the same ones)
-    Var n, c, j, p, k;
+    Var n, c, j, p, k, ls{"ls"};
     // domain sizes (Exprs over Params / buffer extents)
     Expr numSamples;
     Expr chunkSizeE;
     Expr numChunks;
-    Expr numCrossE;
-    Expr numPiecesE;
-    Expr numCrossSafe;
-    Expr numPiecesSafe;
+    Expr numCross;
+    Expr numPieces;
     std::vector<Argument> args;
 };
 
@@ -119,8 +161,9 @@ struct PipelineGraph {
 // Algorithm: buffer parameters, coefficient design and all Func definitions.
 // ---------------------------------------------------------------------------
 struct PipelineInputs {
-    ImageParam x, cutOff, chunkStart, chunkLen, chunkReset, crossIndex, pieceStart, pieceLen, pieceZero, pieceChunk, crossLastPiece, samplePiece, samplePieceOff;
-    Expr sf, Q, chunkSize, numChunks, numCross, numPieces, biquadType;
+    ImageParam x, cutOff, chunkStart, chunkLen, chunkReset, crossIndex;
+    ImageParam pieceStart, pieceLen, crossChunk, crossLastPiece, crossPiece;
+    Expr sf, Q, chunkSize, chunkMagic, chunkShift, numChunks, numCross, numPieces, biquadType;
     std::vector<Argument> args;
 };
 
@@ -129,6 +172,8 @@ PipelineInputs makeJitInputs() {
     Param<double> sf("sf");
     Param<double> Q("Q");
     Param<int32_t> chunkSize("chunkSize");
+    Param<uint32_t> chunkMagic("chunkMagic");
+    Param<int32_t> chunkShift("chunkShift");
     Param<int32_t> numChunks("numChunks");
     Param<int32_t> biquadType("biquadType");
 
@@ -142,17 +187,16 @@ PipelineInputs makeJitInputs() {
     // coefficients; piece 0 continues from the chunk's incoming state (the tail
     // of the previous sequence), pieces >= 1 start from zero state (heads of
     // new sequences).
-    [[maybe_unused]] ImageParam chunkReset(UInt(8), 1, "chunkReset");
-    [[maybe_unused]] ImageParam crossIndex(Int(32), 1, "crossIndex");
-    [[maybe_unused]] ImageParam pieceStart(Int(32), 1, "pieceStart");
-    [[maybe_unused]] ImageParam pieceLen(Int(32), 1, "pieceLen");
-    [[maybe_unused]] ImageParam pieceZero(Int(32), 1, "pieceZero");
-    [[maybe_unused]] ImageParam pieceChunk(Int(32), 1, "pieceChunk");
-    [[maybe_unused]] ImageParam crossLastPiece(Int(32), 1, "crossLastPiece");
-    [[maybe_unused]] ImageParam samplePiece(Int(32), 1, "samplePiece");
-    [[maybe_unused]] ImageParam samplePieceOff(Int(32), 1, "samplePieceOff");
-    [[maybe_unused]] Param<int32_t> numCross("numCross");
-    [[maybe_unused]] Param<int32_t> numPieces("numPieces");
+    ImageParam chunkReset(UInt(8), 1, "chunkReset");
+    ImageParam crossIndex(Int(32), 1, "crossIndex");
+    ImageParam pieceStart(Int(32), 1, "pieceStart");
+    ImageParam pieceLen(Int(32), 1, "pieceLen");
+    ImageParam crossChunk(Int(32), 1, "crossChunk");
+    ImageParam crossLastPiece(Int(32), 1, "crossLastPiece");
+    // Piece ID indexed by (sample offset, crossing chunk).
+    ImageParam crossPiece(Int(32), 2, "crossPiece");
+    Param<int32_t> numCross("numCross");
+    Param<int32_t> numPieces("numPieces");
     PipelineInputs in;
     in.x = x;
     in.cutOff = cutOff;
@@ -162,33 +206,32 @@ PipelineInputs makeJitInputs() {
     in.crossIndex = crossIndex;
     in.pieceStart = pieceStart;
     in.pieceLen = pieceLen;
-    in.pieceZero = pieceZero;
-    in.pieceChunk = pieceChunk;
+    in.crossChunk = crossChunk;
     in.crossLastPiece = crossLastPiece;
-    in.samplePiece = samplePiece;
-    in.samplePieceOff = samplePieceOff;
+    in.crossPiece = crossPiece;
     in.sf = sf;
     in.Q = Q;
     in.chunkSize = chunkSize;
+    in.chunkMagic = chunkMagic;
+    in.chunkShift = chunkShift;
     in.numChunks = numChunks;
     in.numCross = numCross;
     in.numPieces = numPieces;
     in.biquadType = biquadType;
-    in.args = {x, cutOff, chunkStart, chunkLen};
+    in.args = {x, cutOff, chunkStart, chunkLen, chunkReset};
     if constexpr (Varlen) {
-        in.args.push_back(chunkReset);
         in.args.push_back(crossIndex);
         in.args.push_back(pieceStart);
         in.args.push_back(pieceLen);
-        in.args.push_back(pieceZero);
-        in.args.push_back(pieceChunk);
+        in.args.push_back(crossChunk);
         in.args.push_back(crossLastPiece);
-        in.args.push_back(samplePiece);
-        in.args.push_back(samplePieceOff);
+        in.args.push_back(crossPiece);
     }
     in.args.push_back(sf);
     in.args.push_back(Q);
     in.args.push_back(chunkSize);
+    in.args.push_back(chunkMagic);
+    in.args.push_back(chunkShift);
     in.args.push_back(numChunks);
     if constexpr (Varlen) {
         in.args.push_back(numCross);
@@ -200,7 +243,7 @@ PipelineInputs makeJitInputs() {
 }
 
 template<typename T, typename AccT, bool Varlen, bool Gather = true>
-PipelineGraph buildAlgorithm(const PipelineInputs &in = makeJitInputs<T, Varlen>()) {
+PipelineGraph buildAlgorithm(const Target &target, const PipelineInputs &in = makeJitInputs<T, Varlen>()) {
     static_assert(!Varlen || Gather, "varlen requires gather");
     Var n("n"), c("c"), j("j"), p("p"), k("k");
     const auto &x = in.x;
@@ -211,11 +254,9 @@ PipelineGraph buildAlgorithm(const PipelineInputs &in = makeJitInputs<T, Varlen>
     const auto &crossIndex = in.crossIndex;
     const auto &pieceStart = in.pieceStart;
     const auto &pieceLen = in.pieceLen;
-    const auto &pieceZero = in.pieceZero;
-    const auto &pieceChunk = in.pieceChunk;
+    const auto &crossChunk = in.crossChunk;
     const auto &crossLastPiece = in.crossLastPiece;
-    const auto &samplePiece = in.samplePiece;
-    const auto &samplePieceOff = in.samplePieceOff;
+    const auto &crossPiece = in.crossPiece;
     const auto &sf = in.sf;
     const auto &Q = in.Q;
     const auto &chunkSize = in.chunkSize;
@@ -223,13 +264,15 @@ PipelineGraph buildAlgorithm(const PipelineInputs &in = makeJitInputs<T, Varlen>
     const auto &numCross = in.numCross;
     const auto &numPieces = in.numPieces;
     const auto &biquadType = in.biquadType;
-    // Safe extents for the (possibly empty) crossing/piece domains.
-    Expr numCrossS = max(numCross, 1);
-    Expr numPiecesS = max(numPieces, 1);
+    // The crossing kernel runs only when both domains are nonempty.
 
     // Wrap a value into the recursion type of this instantiation.
     auto ac = [&](const Expr &e) { return cast<AccT>(e); };
     auto K = [&](double v) { return cast<AccT>(D(v)); };
+    // Keep the rerun recurrence in the same order for standalone and
+    // multi-target SSE2 builds. Leave FMA and GPU scheduling unrestricted.
+    const bool strictRecurrence = !target.has_feature(Target::FMA) && !target.has_gpu_feature();
+    auto strictFp = [&](const Expr &e) { return strictRecurrence ? strict_float(e) : e; };
 
     PipelineGraph graph;
     graph.n = n;
@@ -244,21 +287,70 @@ PipelineGraph buildAlgorithm(const PipelineInputs &in = makeJitInputs<T, Varlen>
     graph.numSamples = N;
     graph.chunkSizeE = chunkSize;
     graph.numChunks = numChunks;
-    graph.numCrossE = numCross;
-    graph.numPiecesE = numPieces;
-    graph.numCrossSafe = numCrossS;
-    graph.numPiecesSafe = numPiecesS;
+    graph.numCross = numCross;
+    graph.numPieces = numPieces;
 
-    // ---- per-chunk cutoff: logmeanexp of the per-sample cutoff (double) ---
+    // ---- per-chunk cutoff: sum of logs of the per-sample cutoff (double) ---
     graph.meanLog = Func("meanLog");
-    graph.meanLog(c) = D(0.0);
-    RDom rc(0, chunkSize);
-    Expr cutSample = cast<double>(cutOff(clamp(startE + rc, 0, N - 1)));
-    graph.meanLog(c) += select(rc < lenE, log(max(cutSample, D(1e-30))), D(0.0));
+
+    auto sampleIndex = [&](Expr offset) {
+        // Starts and lengths partition [0, N). Only the last chunk can be short.
+        return unsafe_promise_clamped(startE + select(offset < lenE, offset, 0), 0, N - 1);
+    };
+    // For each complete tile, accumulate mantissa products and exact binary
+    // exponent sums in parallel. All 64 mantissas are in [1, 2), so the
+    // combined product is below 2^64 for every valid input. Uniform tiles
+    // repeat one log in sample order to preserve scalar rounding at low cutoff.
+    auto accumulateLog = [&](Func f, Func partial, Func tileLog, Var block, Expr start, Expr length) {
+        const Var ls = graph.ls, tile("tile");
+        const int lanes = target.natural_vector_size(Float(64));
+        const Expr base = start + tile * logTile;
+        const Expr center = cast<double>(cutOff(unsafe_promise_clamped(base, 0, N - 1)));
+        const Expr mask = Expr(uint64_t{0x000fffffffffffff});
+        const Expr one = Expr(uint64_t{0x3ff0000000000000});
+        Expr product = D(1.0), exponent = Expr(uint64_t{0}), same = cast<bool>(true);
+        for (int i = 0; i < logTile; i += lanes) {
+            const Expr n = unsafe_promise_clamped(base + i + ls, 0, N - 1);
+            const Expr x = cast<double>(cutOff(n));
+            const Expr raw = reinterpret<uint64_t>(select(x < D(1e-30), D(1e-30), x));
+            product *= reinterpret<double>((raw & mask) | one);
+            exponent += raw >> 52;
+            same = same && x == center;
+        }
+        partial(ls, tile, block) = Tuple(product, exponent, same);
+        f(block) = D(0.0);
+        // Compute one log per full tile before the sample-order reduction.
+        Expr tProduct = partial(0, tile, block)[0];
+        Expr tExponent = partial(0, tile, block)[1];
+        Expr tSame = partial(0, tile, block)[2];
+        for (int i = 1; i < lanes; ++i) {
+            tProduct = tProduct * partial(i, tile, block)[0];
+            tExponent = tExponent + partial(i, tile, block)[1];
+            tSame = tSame && partial(i, tile, block)[2];
+        }
+        const Expr tE = cast<int32_t>(tExponent) - logTile * 1023;
+        const Expr tAnchor =
+            cast<double>(cutOff(unsafe_promise_clamped(start + tile * logTile, 0, N - 1)));
+        tileLog(tile, block) = fastLnPositiveF64(select(tSame, tAnchor, tProduct), select(tSame, 0, tE));
+        RDom r(0, logTile, 0, chunkSize / logTile);
+        r.where(r.y < length / logTile);
+        same = partial(0, r.y, block)[2];
+        for (int i = 1; i < lanes; ++i) {
+            same = same && partial(i, r.y, block)[2];
+        }
+        r.where(r.x < select(same, logTile, 1));
+        f(block) = strict_float(f(block) + tileLog(r.y, block));
+        // Only full tiles reach the vector loads. Visit the remaining
+        // samples individually, including one-sample chunks and pieces.
+        RDom tail(0, logTile - 1);
+        tail.where(tail < length % logTile);
+        const Expr i = unsafe_promise_clamped(start + (length / logTile) * logTile + tail, 0, N - 1);
+        f(block) = strict_float(f(block) + fastLnPositiveF64(cast<double>(cutOff(i))));
+    };
+    accumulateLog(graph.meanLog, graph.logLanes, graph.tileLog, c, startE, lenE);
 
     // ---- RBJ coefficient design (double, one trig pass per block) ---------
-    // Clamp to a safe range: the logmeanexp is positive, but it may land on or
-    // above Nyquist if the caller's automation does; tests keep well inside.
+    // Clamp the geometric mean before coefficient design.
     auto designCoeffs = [&](const Expr &logSum, const Expr &count) {
         const Expr fc = clamp(exp(logSum / cast<double>(count)), sf * D(1e-9),
                               sf * D(0.5) * D(1.0 - 1e-6));
@@ -300,13 +392,9 @@ PipelineGraph buildAlgorithm(const PipelineInputs &in = makeJitInputs<T, Varlen>
     graph.pieceCoef = Func("pieceCoef");
     graph.pieceCoefF = Func("pieceCoefF");
     if constexpr (Varlen) {
-        graph.meanLogPiece(p) = D(0.0);
-        RDom rp(0, chunkSize);
-        const Expr pStart = clamp(pieceStart(p), 0, N - 1);
-        const Expr pLen = clamp(pieceLen(p), 0, chunkSize);
-        const Expr cs = cast<double>(cutOff(clamp(pStart + rp, 0, N - 1)));
-        graph.meanLogPiece(p) += select(rp < pLen, log(max(cs, D(1e-30))), D(0.0));
-        graph.pieceCoef(p) = designCoeffs(graph.meanLogPiece(p), pLen);
+        accumulateLog(graph.meanLogPiece, graph.pieceLogLanes, graph.pieceTileLog, p, pieceStart(p),
+                      pieceLen(p));
+        graph.pieceCoef(p) = designCoeffs(graph.meanLogPiece(p), pieceLen(p));
         graph.pieceCoefF(p) = Tuple(ac(graph.pieceCoef(p)[0]), ac(graph.pieceCoef(p)[1]),
                                     ac(graph.pieceCoef(p)[2]), ac(graph.pieceCoef(p)[3]),
                                     ac(graph.pieceCoef(p)[4]));
@@ -318,17 +406,12 @@ PipelineGraph buildAlgorithm(const PipelineInputs &in = makeJitInputs<T, Varlen>
     auto pa2 = [&](const Expr &piece) { return graph.pieceCoefF(piece)[4]; };
 
     // ---- stage 1a: zero-state terminal state q per chunk (AccT) -----------
-    // Every chunk is run at its full chunkSize length, with no per-sample "is
-    // this sample still inside the chunk" mask.  That is exact for full chunks,
-    // and for a short chunk (the last chunk of the signal) the terminal state is
-    // never consumed: the next chunk starts a new sequence, and out-of-sequence
-    // samples only affect outputs at j >= len, which the gather never reads
-    // (causality).  The only remaining length-dependent consumer is the cutoff
-    // average above.
+    // Only the last chunk can be short and its terminal state is unused.
+    // Reading its first sample for the padding keeps all accesses in range.
     graph.chunkQ = Func("chunkQ");
     graph.chunkQ(c) = Tuple(K(0.0), K(0.0));
     RDom rm(1, chunkSize);
-    Expr xm = ac(x(clamp(startE + rm - 1, 0, N - 1)));
+    Expr xm = ac(x(sampleIndex(rm - 1)));
     Expr ym = cb0(c) * xm + graph.chunkQ(c)[0];
     graph.chunkQ(c) = Tuple(cb1(c) * xm - ca1(c) * ym + graph.chunkQ(c)[1],
                             cb2(c) * xm - ca2(c) * ym);
@@ -363,16 +446,16 @@ PipelineGraph buildAlgorithm(const PipelineInputs &in = makeJitInputs<T, Varlen>
     graph.crossQ = Func("crossQ");
     if constexpr (Varlen) {
         graph.crossQ(k) = Tuple(K(0.0), K(0.0));
-        const Expr lp = clamp(crossLastPiece(k), 0, numPiecesS - 1);
+        const Expr lp = clamp(crossLastPiece(k), 0, numPieces - 1);
         const Expr lpStart = clamp(pieceStart(lp), 0, N - 1);
         const Expr lpLen = clamp(pieceLen(lp), 0, chunkSize);
         RDom rq(1, chunkSize);
-        const Expr xq = ac(x(clamp(lpStart + rq - 1, 0, N - 1)));
+        rq.where(rq <= lpLen);
+        const Expr xq = ac(x(unsafe_promise_clamped(lpStart + (rq - 1), 0, N - 1)));
         const Expr yq = pb0(lp) * xq + graph.crossQ(k)[0];
         graph.crossQ(k) = Tuple(
-            select(rq <= lpLen, pb1(lp) * xq - pa1(lp) * yq + graph.crossQ(k)[1],
-                   graph.crossQ(k)[0]),
-            select(rq <= lpLen, pb2(lp) * xq - pa2(lp) * yq, graph.crossQ(k)[1]));
+            pb1(lp) * xq - pa1(lp) * yq + graph.crossQ(k)[1],
+            pb2(lp) * xq - pa2(lp) * yq);
     }
 
     // ---- stage 2: exact affine scan over chunk boundary states (double) ---
@@ -387,7 +470,7 @@ PipelineGraph buildAlgorithm(const PipelineInputs &in = makeJitInputs<T, Varlen>
         // boundary, so its map is M = 0 and q comes from crossQ.  A chunk that
         // starts exactly on a sequence boundary is reset before being used.
         const Expr cross = crossIndex(prev) >= 0;
-        const Expr ci = clamp(crossIndex(prev), 0, numCrossS - 1);
+        const Expr ci = clamp(crossIndex(prev), 0, numCross - 1);
         const Expr q0 = cast<double>(select(cross, graph.crossQ(ci)[0], graph.chunkQ(prev)[0]));
         const Expr q1 = cast<double>(select(cross, graph.crossQ(ci)[1], graph.chunkQ(prev)[1]));
         const Expr mscale = select(cross, D(0.0), D(1.0));
@@ -405,11 +488,17 @@ PipelineGraph buildAlgorithm(const PipelineInputs &in = makeJitInputs<T, Varlen>
         const Expr m01 = mc;
         const Expr m10 = -a2(prev) * mc;
         const Expr m11 = md;
+        // A chunk that starts on a sequence boundary is reset before use. This
+        // matches the varlen scan for the numCross == 0 case, so the varlen
+        // entry points can reuse the direct/gather kernels there. Single-sequence
+        // calls pass an all-zero reset buffer and keep the original behavior.
         graph.chunkState(rs) = Tuple(
-            m00 * graph.chunkState(prev)[0] + m01 * graph.chunkState(prev)[1] +
-                cast<double>(graph.chunkQ(prev)[0]),
-            m10 * graph.chunkState(prev)[0] + m11 * graph.chunkState(prev)[1] +
-                cast<double>(graph.chunkQ(prev)[1]));
+            select(chunkReset(rs) != 0, D(0.0),
+                   m00 * graph.chunkState(prev)[0] + m01 * graph.chunkState(prev)[1] +
+                       cast<double>(graph.chunkQ(prev)[0])),
+            select(chunkReset(rs) != 0, D(0.0),
+                   m10 * graph.chunkState(prev)[0] + m11 * graph.chunkState(prev)[1] +
+                       cast<double>(graph.chunkQ(prev)[1])));
     }
 
     // Device-facing copy of the scan state (AccT).  CPU: identity; GPU: the
@@ -417,257 +506,180 @@ PipelineGraph buildAlgorithm(const PipelineInputs &in = makeJitInputs<T, Varlen>
     graph.chunkStateF = Func("chunkStateF");
     graph.chunkStateF(c) = Tuple(ac(graph.chunkState(c)[0]), ac(graph.chunkState(c)[1]));
 
-    // ---- stage 3: rerun each chunk from its exact boundary state (AccT) ---
-    // g(c, j) is the filter state *before* sample j of chunk c.
-    graph.g = Func("g");
-    graph.g(c, j) = Tuple(graph.chunkStateF(c)[0], graph.chunkStateF(c)[1]);
-    RDom rg(1, chunkSize - 1);
-    Expr xg = ac(x(clamp(startE + rg - 1, 0, N - 1)));
-    Expr yg = cb0(c) * xg + graph.g(c, rg - 1)[0];
-    graph.g(c, rg) = Tuple(cb1(c) * xg - ca1(c) * yg + graph.g(c, rg - 1)[1],
-                           cb2(c) * xg - ca2(c) * yg);
+    // ---- stage 3: rerun each chunk from its boundary state ----------------
+    // Reuse the final two destinations as d1 and d2. A multi-scatter reads
+    // both old states before writing either new state. The final update
+    // replaces these two slots with their actual outputs. For length one
+    // the slots coincide and both final stores write the same sample.
+    auto rerun = [&](Func y, Var block, Expr chunk, bool crossing) {
+        const Expr first = unsafe_promise_clamped(max(chunkSize - 2, 0), 0, chunkSize - 1);
+        const Expr last = chunkSize - 1;
+        const Expr s0 = graph.chunkStateF(chunk)[0];
+        const Expr s1 = graph.chunkStateF(chunk)[1];
+        y(j, block) = undef<AccT>();
+        y(scatter(first, last), block) = gather(s0, select(chunkSize == 1, s0, s1));
 
-    // yc is the per-sample output.  In Gather mode it is the internal
-    // chunk-major buffer used by the in-place path and the varlen merge.  In
-    // direct mode it is the pipeline output itself and is declared as yc(j, c)
-    // so that its default storage layout is exactly the sample order
-    // (index = j + c*chunkSize = n): the allocating path can hand it a padded
-    // caller buffer and return it cropped to N, with no gather pass.
-    auto ycValue = [&](const Expr &cc, const Expr &jj) {
-        const Expr st = chunkStart(cc);
-        const Expr xv = ac(x(clamp(st + jj, 0, N - 1)));
-        return cast<T>(cb0(cc) * xv + graph.g(cc, jj)[0]);
+        auto step = [&](Expr pos, Expr d1, Expr d2) {
+            const Expr sample = chunkStart(chunk) + pos;
+            const Expr xx = ac(x(unsafe_promise_clamped(
+                select(sample < N, sample, N - 1), 0, N - 1)));
+            Expr b = cb0(chunk), bOne = cb1(chunk), aOne = ca1(chunk), aTwo = ca2(chunk);
+            if (crossing) {
+                const Expr id = unsafe_promise_clamped(crossPiece(pos, block), 0, numPieces - 1);
+                const Expr reset = (pos != 0) && (sample == pieceStart(id));
+                d1 = select(reset, K(0.0), d1);
+                d2 = select(reset, K(0.0), d2);
+                b = pb0(id); bOne = pb1(id); aOne = pa1(id); aTwo = pa2(id);
+            }
+            const Expr value = strictFp(b * xx + d1);
+            return Tuple(value, strictFp(bOne * xx - aOne * value + d2),
+                         strictFp(b * xx - aTwo * value));
+        };
+        // Keep several consecutive state transitions in registers. This
+        // amortizes the strided stores of the two state slots across samples.
+        auto runGroup = [&](Expr start, Expr count, int width) {
+            RDom r(start, count);
+            Expr d1 = y(first, block), d2 = y(last, block);
+            std::vector<Expr> locations, values;
+            for (int i = 0; i < width; ++i) {
+                const Expr pos = unsafe_promise_clamped(r * width + i, 0, chunkSize - 1);
+                const auto next = step(pos, d1, d2);
+                locations.push_back(pos);
+                values.push_back(next[0]);
+                d1 = next[1];
+                d2 = next[2];
+            }
+            locations.insert(locations.end(), {first, last});
+            values.insert(values.end(), {d1, d2});
+            y(scatter(locations), block) = gather(values);
+        };
+        if (crossing) {
+            runGroup(0, first, 1);
+        } else {
+            runGroup(0, first / 4, 4);
+            runGroup((first / 4) * 4, first % 4, 1);
+        }
+        const auto a = step(first, y(first, block), y(last, block));
+        const auto b = step(last, a[1], a[2]);
+        y(scatter(first, last), block) = gather(a[0], select(chunkSize == 1, a[0], b[0]));
     };
     graph.yc = Func("yc");
-    if constexpr (Gather) {
-        graph.yc(c, j) = ycValue(c, j);
-    } else {
-        graph.yc(j, c) = ycValue(c, j);
-    }
-
-    // ---- crossing pieces: filter states and outputs (varlen only) ---------
-    // pieceState(p, j) is the state before sample j of piece p.  Piece 0
-    // inherits the state entering its chunk; every following piece starts from
-    // zero (its first sample is a sequence start).
-    graph.pieceState = Func("pieceState");
-    graph.pieceOut = Func("pieceOut");
+    rerun(graph.yc, c, c, false);
     if constexpr (Varlen) {
-        const Expr pc = clamp(pieceChunk(p), 0, numChunks - 1);
-        const Expr zero = pieceZero(p) != 0;
-        graph.pieceState(p, j) = Tuple(
-            select(zero, K(0.0), graph.chunkStateF(pc)[0]),
-            select(zero, K(0.0), graph.chunkStateF(pc)[1]));
-        RDom rj(1, chunkSize);
-        const Expr ps0 = clamp(pieceStart(p), 0, N - 1);
-        const Expr xp = ac(x(clamp(ps0 + rj - 1, 0, N - 1)));
-        const Expr yp = pb0(p) * xp + graph.pieceState(p, rj - 1)[0];
-        graph.pieceState(p, rj) = Tuple(
-            pb1(p) * xp - pa1(p) * yp + graph.pieceState(p, rj - 1)[1],
-            pb2(p) * xp - pa2(p) * yp);
-        graph.pieceOut(p, j) = cast<T>(pb0(p) * ac(x(clamp(ps0 + j, 0, N - 1))) +
-                                       graph.pieceState(p, j)[0]);
+        graph.crossOut = Func("crossOut");
+        rerun(graph.crossOut, k, unsafe_promise_clamped(crossChunk(k), 0, numChunks - 1), true);
     }
 
-    // ---- gather the chunk-major output back to sample order ---------------
-    // The chunk grid is global, so this mapping is the same for fixed and
-    // varlen modes (sample index n = chunk * chunkSize + lane).
+    // Keep the recurrence in AccT through the last sample. In-place calls
+    // delay writeback until the input and any overlapping cutoff are consumed.
     if constexpr (Gather) {
-        const Expr chunkIdx = clamp(n / chunkSize, 0, numChunks - 1);
-        const Expr sampleInChunk = clamp(n - chunkIdx * chunkSize, 0, chunkSize - 1);
-        graph.out = Func("out");
+        const Expr idx = unsafe_promise_clamped(
+            chunkQuotient(n, in.chunkMagic, in.chunkShift, target), 0, numChunks - 1);
+        const Expr offset = unsafe_promise_clamped(n - idx * chunkSize, 0, chunkSize - 1);
+        Expr value = graph.yc(offset, idx);
         if constexpr (Varlen) {
-            // Non-crossing samples come from the bulk chunk output; crossing
-            // samples are taken from their piece's dedicated kernel.
-            const Expr pid = samplePiece(n);
-            const Expr pOff = samplePieceOff(n);
-            const Expr pieceVal = graph.pieceOut(clamp(pid, 0, numPiecesS - 1),
-                                                 clamp(pOff, 0, chunkSize - 1));
-            graph.out(n) = select(pid >= 0, pieceVal, graph.yc(chunkIdx, sampleInChunk));
-        } else {
-            graph.out(n) = graph.yc(chunkIdx, sampleInChunk);
+            const Expr cross = crossIndex(idx);
+            const Expr row = unsafe_promise_clamped(select(cross == -1, 0, cross), 0, numCross - 1);
+            value = select(cross >= 0, graph.crossOut(offset, row), value);
         }
+        graph.out = Func("out");
+        graph.out(n) = cast<T>(value);
+    } else if constexpr (std::is_same_v<T, AccT>) {
+        graph.out = graph.yc;
+    } else {
+        graph.out = Func("out");
+        graph.out(j, c) = cast<T>(graph.yc(j, c));
     }
-
     graph.args = in.args;
-
     return graph;
 }
 
-// ---------------------------------------------------------------------------
-// CPU schedule.  Cheap reductions and the serial scan run on the host, the
-// per-chunk filters use the task pool.
-// ---------------------------------------------------------------------------
-template<typename T, typename AccT, bool Varlen, bool Gather>
-void scheduleCpu(PipelineGraph &graph) {
-    Expr taskSize = max(1, graph.numChunks / 256);
-    auto chunkParallel = [&](Func f) {
-        f.compute_root()
-            .bound(graph.c, 0, graph.numChunks)
-            .parallel(graph.c, taskSize, TailStrategy::GuardWithIf);
+// Coefficients and the affine scan always run on the host. The log sums
+// vectorize contiguous samples. The recurrence vectorizes independent chunks.
+template<bool Varlen>
+void scheduleHost(PipelineGraph &g, const Target &target) {
+    const int lanes = target.natural_vector_size(Float(64));
+    constexpr auto guard = TailStrategy::GuardWithIf;
+    auto logs = [&](Func f, Func partial, Func tileLog, Var block, Expr count) {
+        partial.compute_at(f, f.rvars()[1]).store_in(MemoryType::Stack)
+            .bound(g.ls, 0, lanes).vectorize(g.ls);
+        tileLog.compute_at(f, f.rvars()[1]).store_in(MemoryType::Stack);
+        f.compute_root().bound(block, 0, count).parallel(block, 64, guard);
+        f.update(0).parallel(block, 64, guard);
+        f.update(1).parallel(block, 64, guard);
     };
-    auto chunkUpdate = [&](Func f) {
-        f.update(0).parallel(graph.c, taskSize, TailStrategy::GuardWithIf);
-    };
-
-    chunkParallel(graph.meanLog);
-    chunkUpdate(graph.meanLog);
-    chunkParallel(graph.coef);
-    chunkParallel(graph.coefF);
-    chunkParallel(graph.chunkQ);
-    chunkUpdate(graph.chunkQ);
-    chunkParallel(graph.chunkM);
-    chunkUpdate(graph.chunkM);
-    graph.chunkState.compute_root().bound(graph.c, 0, graph.numChunks);
-    graph.chunkStateF.compute_root().bound(graph.c, 0, graph.numChunks);
-
+    logs(g.meanLog, g.logLanes, g.tileLog, g.c, g.numChunks);
+    g.chunkM.compute_root().bound(g.c, 0, g.numChunks).parallel(g.c, 64, guard);
+    g.chunkM.update().vectorize(g.c, lanes, guard).parallel(g.c, 64 / lanes, guard);
+    g.coef.compute_root().bound(g.c, 0, g.numChunks).parallel(g.c, 64, guard);
+    g.chunkState.compute_root().bound(g.c, 0, g.numChunks);
     if constexpr (Varlen) {
-        Expr pieceTask = max(1, graph.numPiecesSafe / 256);
-        graph.meanLogPiece.compute_root()
-            .bound(graph.p, 0, graph.numPiecesSafe)
-            .parallel(graph.p, pieceTask, TailStrategy::GuardWithIf);
-        graph.meanLogPiece.update(0).parallel(graph.p, pieceTask, TailStrategy::GuardWithIf);
-        graph.pieceCoef.compute_root()
-            .bound(graph.p, 0, graph.numPiecesSafe)
-            .parallel(graph.p, pieceTask, TailStrategy::GuardWithIf);
-        graph.pieceCoefF.compute_root()
-            .bound(graph.p, 0, graph.numPiecesSafe)
-            .parallel(graph.p, pieceTask, TailStrategy::GuardWithIf);
-        Expr crossTask = max(1, graph.numCrossSafe / 64);
-        graph.crossQ.compute_root()
-            .bound(graph.k, 0, graph.numCrossSafe)
-            .parallel(graph.k, crossTask, TailStrategy::GuardWithIf);
-        graph.crossQ.update(0).parallel(graph.k, crossTask, TailStrategy::GuardWithIf);
-        graph.pieceOut.compute_root()
-            .bound(graph.p, 0, graph.numPiecesSafe)
-            .bound(graph.j, 0, graph.chunkSizeE)
-            .reorder(graph.j, graph.p)
-            .parallel(graph.p, pieceTask, TailStrategy::GuardWithIf);
-        graph.pieceState.compute_at(graph.pieceOut, graph.p);
-    }
-
-    if constexpr (Gather) {
-        // c outer (parallel), j inner; g is computed once per chunk.
-        graph.yc.compute_root()
-            .bound(graph.c, 0, graph.numChunks)
-            .bound(graph.j, 0, graph.chunkSizeE)
-            .reorder(graph.j, graph.c)
-            // j contiguous: the chunk-major buffer is then already in sample
-            // order, so the gather pass reads and writes sequentially.
-            .reorder_storage(graph.j, graph.c)
-            .parallel(graph.c, taskSize, TailStrategy::GuardWithIf);
-        graph.g.compute_at(graph.yc, graph.c);
-        Var no("no"), ni("ni");
-        Expr gatherTask = min(4096, graph.numSamples);
-        graph.out.compute_root()
-            .split(graph.n, no, ni, gatherTask, TailStrategy::ShiftInwards)
-            .parallel(no);
-    } else {
-        // Same traversal, but yc is declared (j, c): its default storage layout
-        // is already the sample order.
-        graph.yc.compute_root()
-            .bound(graph.j, 0, graph.chunkSizeE)
-            .bound(graph.c, 0, graph.numChunks)
-            .reorder(graph.j, graph.c)
-            .parallel(graph.c, taskSize, TailStrategy::GuardWithIf);
-        graph.g.compute_at(graph.yc, graph.c);
+        logs(g.meanLogPiece, g.pieceLogLanes, g.pieceTileLog, g.p, g.numPieces);
+        g.pieceCoef.compute_root().bound(g.p, 0, g.numPieces).parallel(g.p, 64, guard);
     }
 }
 
-// ---------------------------------------------------------------------------
-// GPU schedule (Metal / CUDA / OpenCL via Halide's Default_GPU).
-//
-// The coefficient design and the serial chunk scan stay on the host (double);
-// the per-chunk filters run on the device (AccT).  Halide inserts the small
-// host<->device copies around the device-facing staging Funcs (coefF,
-// chunkStateF), so a single merged pipeline does the whole job.
-// ---------------------------------------------------------------------------
 template<typename T, typename AccT, bool Varlen, bool Gather>
-void scheduleGpu(PipelineGraph &graph) {
-    constexpr int kThreads = 64;
-    Expr taskSize = max(1, graph.numChunks / 256);
+void scheduleCpu(PipelineGraph &g, const Target &target) {
+    scheduleHost<Varlen>(g, target);
+    constexpr auto guard = TailStrategy::GuardWithIf;
+    const int lanes = target.natural_vector_size(Float(64));
+    const int outLanes = target.natural_vector_size(halide_type_of<T>());
+    g.chunkQ.compute_root().bound(g.c, 0, g.numChunks)
+        .parallel(g.c, 64, guard);
+    // The outer loop counts vectors. Keep 64 chunks per task, including
+    // the 256-chunk case where four threads can work independently.
+    g.chunkQ.update().vectorize(g.c, lanes, guard).parallel(g.c, 64 / lanes, guard);
 
-    // ---- host stages (double, cheap or precision-sensitive) --------------
-    graph.meanLog.compute_root()
-        .bound(graph.c, 0, graph.numChunks)
-        .parallel(graph.c, taskSize, TailStrategy::GuardWithIf);
-    graph.meanLog.update(0).parallel(graph.c, taskSize, TailStrategy::GuardWithIf);
-    graph.coef.compute_root()
-        .bound(graph.c, 0, graph.numChunks)
-        .parallel(graph.c, taskSize, TailStrategy::GuardWithIf);
-    graph.coefF.compute_root()
-        .bound(graph.c, 0, graph.numChunks)
-        .parallel(graph.c, taskSize, TailStrategy::GuardWithIf);
-    graph.chunkM.compute_root()
-        .bound(graph.c, 0, graph.numChunks)
-        .parallel(graph.c, taskSize, TailStrategy::GuardWithIf);
-    graph.chunkM.update(0).parallel(graph.c, taskSize, TailStrategy::GuardWithIf);
-    // The scan is serial along the chunk dimension, so it runs on the host.
-    graph.chunkState.compute_root().bound(graph.c, 0, graph.numChunks);
-    graph.chunkStateF.compute_root().bound(graph.c, 0, graph.numChunks);
-
-    // ---- device stages ----------------------------------------------------
-    {
-        Var bc("q_b"), tc("q_t");
-        graph.chunkQ.compute_root()
-            .bound(graph.c, 0, graph.numChunks)
-            .gpu_tile(graph.c, bc, tc, kThreads, TailStrategy::GuardWithIf);
-        graph.chunkQ.update(0).gpu_tile(graph.c, bc, tc, kThreads, TailStrategy::GuardWithIf);
-    }
-
+    auto rerun = [&](Func y, Var block, Expr count, bool bulk) {
+        y.compute_root().bound(block, 0, count).bound(g.j, 0, g.chunkSizeE);
+        for (int i = 0; i < y.num_update_definitions(); ++i) {
+            auto update = y.update(i);
+            // Vectorize the four-sample update. Its tail has at most three samples.
+            if (bulk && i == 1) update.vectorize(block, lanes, guard);
+            update.parallel(block, bulk && i == 1 ? 64 / lanes : 64, guard);
+        }
+    };
+    rerun(g.yc, g.c, g.numChunks, true);
     if constexpr (Varlen) {
-        Expr pieceTask = max(1, graph.numPiecesSafe / 256);
-        graph.meanLogPiece.compute_root()
-            .bound(graph.p, 0, graph.numPiecesSafe)
-            .parallel(graph.p, pieceTask, TailStrategy::GuardWithIf);
-        graph.meanLogPiece.update(0).parallel(graph.p, pieceTask, TailStrategy::GuardWithIf);
-        graph.pieceCoef.compute_root()
-            .bound(graph.p, 0, graph.numPiecesSafe)
-            .parallel(graph.p, pieceTask, TailStrategy::GuardWithIf);
-        graph.pieceCoefF.compute_root()
-            .bound(graph.p, 0, graph.numPiecesSafe)
-            .parallel(graph.p, pieceTask, TailStrategy::GuardWithIf);
-        {
-            Var bc("kq_b"), tc("kq_t");
-            graph.crossQ.compute_root()
-                .bound(graph.k, 0, graph.numCrossSafe)
-                .gpu_tile(graph.k, bc, tc, kThreads, TailStrategy::GuardWithIf);
-            graph.crossQ.update(0).gpu_tile(graph.k, bc, tc, kThreads, TailStrategy::GuardWithIf);
-        }
-        {
-            Var bc("po_b"), tc("po_t");
-            graph.pieceOut.compute_root()
-                .bound(graph.p, 0, graph.numPiecesSafe)
-                .bound(graph.j, 0, graph.chunkSizeE)
-                .reorder(graph.j, graph.p)  // p outer: pieceState once per piece
-                .gpu_tile(graph.p, bc, tc, kThreads, TailStrategy::GuardWithIf);
-            graph.pieceState.compute_at(graph.pieceOut, tc);
-        }
+        g.crossQ.compute_root().bound(g.k, 0, g.numCross).parallel(g.k, 64, guard);
+        g.crossQ.update().parallel(g.k, 64, guard);
+        rerun(g.crossOut, g.k, g.numCross, false);
     }
-
     if constexpr (Gather) {
-        {
-            Var bc("y_b"), tc("y_t");
-            graph.yc.compute_root()
-                .bound(graph.c, 0, graph.numChunks)
-                .bound(graph.j, 0, graph.chunkSizeE)
-                .reorder(graph.j, graph.c)  // c outer: g is computed once per chunk
-                .reorder_storage(graph.j, graph.c)
-                .gpu_tile(graph.c, bc, tc, kThreads, TailStrategy::GuardWithIf);
-            graph.g.compute_at(graph.yc, tc);
-        }
-        Var bn("n_b"), tn("n_t");
-        graph.out.compute_root()
-            .bound(graph.n, 0, graph.numSamples)
-            .gpu_tile(graph.n, bn, tn, 256, TailStrategy::GuardWithIf);
-    } else {
-        Var bc("y_b"), tc("y_t");
-        graph.yc.compute_root()
-            .bound(graph.j, 0, graph.chunkSizeE)
-            .bound(graph.c, 0, graph.numChunks)
-            .reorder(graph.j, graph.c)  // c outer: g is computed once per chunk
-            .gpu_tile(graph.c, bc, tc, kThreads, TailStrategy::GuardWithIf);
-        graph.g.compute_at(graph.yc, tc);
+        Var no("no"), ni("ni");
+        g.out.compute_root().bound(g.n, 0, g.numSamples)
+            .split(g.n, no, ni, 4096, guard).vectorize(ni, outLanes, guard).parallel(no);
+    } else if constexpr (!std::is_same_v<T, AccT>) {
+        g.out.compute_root().bound(g.c, 0, g.numChunks).bound(g.j, 0, g.chunkSizeE)
+            .parallel(g.c, 64, guard);
+        g.out.specialize(g.chunkSizeE >= outLanes)
+            .vectorize(g.j, outLanes, TailStrategy::ShiftInwards).always_partition(g.j);
     }
+}
+
+template<typename T, typename AccT, bool Varlen, bool Gather>
+void scheduleGpu(PipelineGraph &g, const Target &target) {
+    scheduleHost<Varlen>(g, target);
+    constexpr auto guard = TailStrategy::GuardWithIf;
+    g.coefF.compute_root().bound(g.c, 0, g.numChunks).parallel(g.c, 64, guard);
+    g.chunkStateF.compute_root().bound(g.c, 0, g.numChunks);
+    auto device = [&](Func f, Var block, Expr count) {
+        Var b("b"), t("t");
+        f.compute_root().bound(block, 0, count).gpu_tile(block, b, t, 64, guard);
+        for (int i = 0; i < f.num_update_definitions(); ++i)
+            f.update(i).gpu_tile(block, b, t, 64, guard);
+    };
+    device(g.chunkQ, g.c, g.numChunks);
+    if constexpr (Varlen) {
+        g.pieceCoefF.compute_root().bound(g.p, 0, g.numPieces).parallel(g.p, 16, guard);
+        device(g.crossQ, g.k, g.numCross);
+        g.crossOut.bound(g.j, 0, g.chunkSizeE);
+        device(g.crossOut, g.k, g.numCross);
+    }
+    g.yc.bound(g.j, 0, g.chunkSizeE);
+    device(g.yc, g.c, g.numChunks);
+    if constexpr (Gather) device(g.out, g.n, g.numSamples);
 }
 
 // ---------------------------------------------------------------------------
@@ -676,9 +688,9 @@ void scheduleGpu(PipelineGraph &graph) {
 
 // CPU-scheduled graph, double recursion state (the portable library path).
 template<typename T, bool Varlen, bool Gather = true>
-PipelineGraph buildPipelineGraph() {
-    PipelineGraph graph = buildAlgorithm<T, double, Varlen, Gather>();
-    scheduleCpu<T, double, Varlen, Gather>(graph);
+PipelineGraph buildPipelineGraph(const Target &target = get_host_target()) {
+    PipelineGraph graph = buildAlgorithm<T, double, Varlen, Gather>(target);
+    scheduleCpu<T, double, Varlen, Gather>(graph, target);
     return graph;
 }
 
@@ -687,18 +699,14 @@ PipelineGraph buildPipelineGraph() {
 // other combinations use the CPU schedule with double recursion.
 template<typename T, typename AccT, bool Varlen, bool Gather>
 Callable compilePipeline(const Target &target) {
-    PipelineGraph graph = buildAlgorithm<T, AccT, Varlen, Gather>();
+    PipelineGraph graph = buildAlgorithm<T, AccT, Varlen, Gather>(target);
     constexpr bool kRecursionIsFloat = std::is_same_v<AccT, float>;
     if (kRecursionIsFloat && target.has_gpu_feature()) {
-        scheduleGpu<T, AccT, Varlen, Gather>(graph);
+        scheduleGpu<T, AccT, Varlen, Gather>(graph, target);
     } else {
-        scheduleCpu<T, AccT, Varlen, Gather>(graph);
+        scheduleCpu<T, AccT, Varlen, Gather>(graph, target);
     }
-    if constexpr (Gather) {
-        return graph.out.compile_to_callable(graph.args, target);
-    } else {
-        return graph.yc.compile_to_callable(graph.args, target);
-    }
+    return graph.out.compile_to_callable(graph.args, target);
 }
 
 }  // namespace detail

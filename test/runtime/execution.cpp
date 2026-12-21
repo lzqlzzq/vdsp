@@ -1,6 +1,7 @@
 // Exercise the shared error boundary with real kernels, not the public argument validator.
 #include "runtime/runtime.hpp"
 #include "vdsp/biquad.hpp"
+#include "biquad/parameters.hpp"
 #if VDSP_USE_JIT
 #include "runtime/jit.hpp"
 #include "biquad/pipeline.hpp"
@@ -47,6 +48,7 @@ int main() {
                 Halide::Runtime::Buffer<uint8_t> reset(2);
                 x.fill(0.1f); cut.fill(1000.0f); len.fill(4); unused.fill(0); reset.fill(0);
                 start(0) = 0; start(1) = 4;
+                const auto divider = vdsp::detail::chunkDivider(4);
                 bool caught = false;
                 try {
 #if VDSP_USE_JIT
@@ -55,19 +57,22 @@ int main() {
                         return vdsp::detail::compilePipeline<float, double, false, false>(target);
                     });
                     vdsp::runtime::invoke("biquad", vdsp::Backend::Cpu, wrongOutput, fn,
-                        x, cut, start, len, 48000.0, 0.707, 4, 2, 0);
+                        x, cut, start, len, reset, 48000.0, 0.707, 4, divider.magic,
+                        divider.shift, 2, 0);
 #else
                     using vdsp::runtime::raw;
                     auto fn = vdsp::generated::biquad_direct(vdsp::Backend::Cpu, x.type());
                     vdsp::runtime::invoke("biquad", vdsp::Backend::Cpu, wrongOutput, fn,
                         raw(x), raw(cut), raw(start), raw(len), raw(reset),
                         raw(unused), raw(unused), raw(unused), raw(unused), raw(unused),
-                        raw(unused), raw(unused), raw(unused), 48000.0, 0.707, 4, 2, 0, 0, 0);
+                        raw(unused), 48000.0, 0.707, 4, divider.magic, divider.shift, 2, 0, 0, 0);
 #endif
                 } catch (const std::runtime_error &error) {
                     const std::string message = error.what();
                     caught = message.find("vdsp::biquad:") != std::string::npos &&
-                             message.find("CPU") != std::string::npos;
+                             message.find("CPU") != std::string::npos &&
+                             message.find("Output buffer ") != std::string::npos &&
+                             message.find("2 dimensions") != std::string::npos;
                 }
                 if (!caught) ++failures;
                 auto out = vdsp::biquad(x, cut, 48000, 0.707, 4, vdsp::LowPass);
