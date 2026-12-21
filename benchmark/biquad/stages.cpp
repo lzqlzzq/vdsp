@@ -1,28 +1,12 @@
-// Deterministic per-stage timing of the blockwise biquad pipeline.
-//
-// Build/run with the release preset:
-//   ./build/osx-arm64-release/benchmark/biquad/biquad_stages
-//
-// It reuses the exact pipeline graph from src/biquad/pipeline.hpp and compiles
-// several pipelines that stop at successive stages, so the difference of the
-// wall times attributes time to:
-//
-//   meanLog            : SIMD mantissa products and exponent sums plus a scalar tail
-//   coefficient design : coef (RBJ, one trig pass/chunk)
-//   stage 1 chunk map  : chunkQ + chunkM (terminal state q, M = A^len)
-//   stage 2 scan       : chunkState (serial affine scan across chunks)
-//   stage 3 rerun      : yc (serial filter per chunk from the exact state)
-//   gather             : out (chunk-major -> sample order)
-//
-// These are differences of independently timed cumulative pipelines.
-// Noise and different output layouts can produce negative differences.
-
+// Time cumulative stages of the library graph. Noise and output layout
+// differences can make the estimated time for one stage negative.
 #include "vdsp/biquad.hpp"
+#include "common.hpp"
 #include "biquad/pipeline.hpp"
 #include "biquad/parameters.hpp"
+#include "utils/divider.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <random>
@@ -31,23 +15,12 @@
 
 namespace {
 
-using Clock = std::chrono::steady_clock;
+using benchmark::Clock;
+using benchmark::elapsedMs;
+using benchmark::toBuffer;
 
 constexpr double kSf = 48000.0;
 constexpr size_t kNumSamples = static_cast<size_t>(kSf) * 60;  // 60 s mono
-
-template<typename T>
-Halide::Runtime::Buffer<T> toBuffer(const std::vector<T> &v) {
-    Halide::Runtime::Buffer<T> buffer(static_cast<int>(v.size()));
-    for (size_t i = 0; i < v.size(); ++i) {
-        buffer(static_cast<int>(i)) = v[i];
-    }
-    return buffer;
-}
-
-double elapsedMs(Clock::time_point a, Clock::time_point b) {
-    return std::chrono::duration<double, std::milli>(b - a).count();
-}
 
 struct StageTimes {
     double coefficientDesign = 0.0;
@@ -70,9 +43,7 @@ int main() {
     }
     auto bx = toBuffer(x), bc = toBuffer(cut);
 
-    // Build the exact same graph the library uses, then compile cumulative
-    // variants of it.
-    vdsp::detail::PipelineGraph graph = vdsp::detail::buildPipelineGraph<double, false>();
+    auto graph = vdsp::detail::buildPipelineGraph<double, false>();
     const std::vector<Halide::Argument> &args = graph.args;
 
     Halide::Var c("c");
@@ -98,7 +69,7 @@ int main() {
                            int32_t chunkSize, int32_t numChunks,
                            const Halide::Runtime::Buffer<int32_t> &start,
                            const Halide::Runtime::Buffer<int32_t> &len) {
-        const auto divider = vdsp::detail::chunkDivider(chunkSize);
+        const auto divider = vdsp::detail::makeDivider(chunkSize);
         Halide::Runtime::Buffer<uint8_t> reset(numChunks);
         reset.fill(0);
         reset.set_host_dirty();
@@ -165,9 +136,7 @@ int main() {
         const double stageSum = times.coefficientDesign + times.chunkMap + times.scan +
                                 times.rerun + times.gather;
 
-        // Full library call, for the per-call overhead (host validation,
-        // metadata, output buffer allocation, callable dispatch) that the
-        // reusable-buffer stage variants do not include.
+        // Include validation, metadata, allocation and dispatch in the public call.
         auto libraryCall = [&]() {
             auto y = vdsp::biquad<double>(bx, bc, kSf, 1.0 / std::sqrt(2.0),
                                           chunkSizeRequest, vdsp::LowPass);
@@ -181,8 +150,7 @@ int main() {
         const auto lb = Clock::now();
         const double tLibrary = elapsedMs(la, lb) / reps;
 
-        // Host-side cutOff validation scan alone (finite && > 0), to size the
-        // O(N) validation cost that happens outside the Halide pipeline.
+        // Measure the host cutoff scan separately.
         auto validationScan = [&]() {
             return vdsp::detail::invalidCutOffCount(bc.data(), N);
         };

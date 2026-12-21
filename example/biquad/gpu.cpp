@@ -24,8 +24,8 @@ int main(int argc, char **argv) {
         const auto signal = example::makeSignalF(n, 3);
         const auto cutoff = example::makeCutoffF(n, 200.0, 3000.0);
         auto x = example::toBuffer(signal), cut = example::toBuffer(cutoff);
-        auto xd = example::toBuffer(example::makeSignalD(signal));
-        auto cd = example::toBuffer(example::makeSignalD(cutoff));
+        auto xd = example::toBuffer(example::toDouble(signal));
+        auto cd = example::toBuffer(example::toDouble(cutoff));
         const auto reference = vdsp::biquad(xd, cd, example::kSf, example::kQ, 256, vdsp::LowPass);
         // The caller owns the external boundary. cut remains on the host for
         // the coefficient-design FP64 island; x is explicitly uploaded once.

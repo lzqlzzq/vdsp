@@ -1,11 +1,12 @@
 #!/bin/sh
 set -eu
 
-prefix_map=$1
-shift
+source_map=$1
+binary_map=$2
+shift 2
 for arg do
     if [ "$arg" = -DCOMPILING_HALIDE_RUNTIME ]; then
-        exec "$@" "$prefix_map"
+        exec "$@" "$source_map" "$binary_map"
     fi
 done
 exec "$@"

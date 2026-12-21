@@ -1,15 +1,7 @@
-// Correctness tests for vdsp::biquad.
-//
-// The reference implementation is the straightforward serial RBJ biquad:
-// for each chunk (of `chunkSize` samples, never crossing a sequence
-// boundary) the cutoff is the geometric mean (logmeanexp) of the per-sample
-// cutoff values, RBJ coefficients are designed from that, and the transposed
-// direct form II recursion is run serially in double precision.
-//
-// vdsp::biquad must reproduce that output: the blockwise affine scan only
-// changes floating point association order, never the filter itself.
-
+// Compare the affine scan with an independent serial double-precision RBJ filter.
 #include "vdsp/biquad.hpp"
+#include "benchmark/biquad/common.hpp"
+#include "example/biquad/common.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -17,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <numbers>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -29,7 +22,6 @@ using vdsp::BiquadType;
 using vdsp::HighPass;
 using vdsp::LowPass;
 
-constexpr double kPi = 3.14159265358979323846;
 int g_failures = 0;
 
 void check(bool condition, const std::string &message) {
@@ -39,13 +31,31 @@ void check(bool condition, const std::string &message) {
     }
 }
 
+void testHelperUploads() {
+    halide_device_interface_t device{};
+    device.copy_to_device = [](void *context, halide_buffer_t *, const halide_device_interface_t *) -> int {
+        ++*static_cast<int *>(context);
+        return halide_error_code_copy_to_device_failed;
+    };
+    const auto probe = [&](Halide::Runtime::Buffer<float> buffer, const std::string &name) {
+        int calls = 0;
+        check(buffer.host_dirty(), name + " marks host data dirty");
+        const int status = buffer.copy_to_device(&device, &calls);
+        check(calls == 1 && status == halide_error_code_copy_to_device_failed,
+              name + " attempts the initial device upload");
+    };
+    const std::vector<float> samples{0.5f, -0.25f, 0.125f};
+    probe(example::toBuffer(samples), "example::toBuffer");
+    probe(benchmark::toBuffer(samples), "benchmark::toBuffer");
+}
+
 struct Coeffs {
     double b0, b1, b2, a1, a2;
 };
 
 Coeffs designCoeffs(double fc, double sf, double Q, BiquadType type) {
     fc = std::clamp(fc, sf * 1e-9, sf * 0.5 * (1.0 - 1e-6));
-    const double w0 = 2.0 * kPi * fc / sf;
+    const double w0 = 2.0 * std::numbers::pi * fc / sf;
     const double cw = std::cos(w0);
     const double sw = std::sin(w0);
     const double alpha = sw / (2.0 * Q);
@@ -137,12 +147,11 @@ Halide::Runtime::Buffer<T> toBuffer(const std::vector<T> &v) {
     return buffer;
 }
 
-std::vector<double> toDouble(const std::vector<float> &v) {
+template<typename T>
+std::vector<double> toDouble(const std::vector<T> &v) {
     return std::vector<double>(v.begin(), v.end());
 }
-std::vector<double> toDouble(const std::vector<double> &v) {
-    return v;
-}
+
 // Relative RMS error between reference and (possibly single precision) output.
 template<typename T>
 double relativeRms(const std::vector<double> &ref, const std::vector<T> &got) {
@@ -731,60 +740,61 @@ int testGpu() {
 }  // namespace
 
 int main(int argc, char **argv) {
-  try {
-    if (argc == 2 && std::string(argv[1]) == "--gpu") return testGpu();
-    std::printf("vdsp::biquad tests\n");
+    try {
+        if (argc == 2 && std::string(argv[1]) == "--gpu") return testGpu();
+        std::printf("vdsp::biquad tests\n");
 
-    // Run the concurrent test first so that it races on the very first JIT
-    // compilation of the float pipeline.
-    testThreadSafety();
+        // Run the concurrent test first so that it races on the very first JIT
+        // compilation of the float pipeline.
+        testThreadSafety();
 
-    const double sf = 48000.0;
-    auto run = [](const char *name, auto &&fn) {
-        std::printf("[%s]\n", name);
-        fn();
-    };
+        const double sf = 48000.0;
+        auto run = [](const char *name, auto &&fn) {
+            std::printf("[%s]\n", name);
+            fn();
+        };
 
-    run("f64 constant cutoff", [&] { testConstantCutoff<double>(sf, 1e-12, "f64"); });
-    run("f64 chunk size invariance", [&] { testChunkSizeInvariance<double>(sf, 1e-12, "f64"); });
-    run("f64 cutoff sweep", [&] { testSweepCutoff<double>(sf, 1e-12, "f64"); });
-    run("f64 varlen", [&] { testVarlen<double>(sf, 1e-12, "f64"); });
-    run("f64 varlen many resets", [&] { testVarlenManyResets<double>(sf, 1e-12, "f64"); });
-    run("f64 varlen per sequence", [&] { testVarlenMatchesPerSequence<double>(sf, 1e-12, "f64"); });
-    run("f64 in place", [&] { testInPlace<double>(sf, "f64"); });
-    run("f64 chunk tails", [&] { testChunkTails<double>(sf, 1e-12); });
-    run("f64 dc gain", [&] { testDcGain<double>(sf, "f64"); });
-    run("f64 degenerate shapes", [&] { testDegenerateShapes<double>(sf, "f64"); });
+        run("helper uploads", testHelperUploads);
+        run("f64 constant cutoff", [&] { testConstantCutoff<double>(sf, 1e-12, "f64"); });
+        run("f64 chunk size invariance", [&] { testChunkSizeInvariance<double>(sf, 1e-12, "f64"); });
+        run("f64 cutoff sweep", [&] { testSweepCutoff<double>(sf, 1e-12, "f64"); });
+        run("f64 varlen", [&] { testVarlen<double>(sf, 1e-12, "f64"); });
+        run("f64 varlen many resets", [&] { testVarlenManyResets<double>(sf, 1e-12, "f64"); });
+        run("f64 varlen per sequence", [&] { testVarlenMatchesPerSequence<double>(sf, 1e-12, "f64"); });
+        run("f64 in place", [&] { testInPlace<double>(sf, "f64"); });
+        run("f64 chunk tails", [&] { testChunkTails<double>(sf, 1e-12); });
+        run("f64 dc gain", [&] { testDcGain<double>(sf, "f64"); });
+        run("f64 degenerate shapes", [&] { testDegenerateShapes<double>(sf, "f64"); });
 
-    run("f32 constant cutoff", [&] { testConstantCutoff<float>(sf, 1e-6, "f32"); });
-    run("f32 chunk size invariance", [&] { testChunkSizeInvariance<float>(sf, 1e-6, "f32"); });
-    run("f32 cutoff sweep", [&] { testSweepCutoff<float>(sf, 1e-6, "f32"); });
-    run("f32 varlen", [&] { testVarlen<float>(sf, 1e-6, "f32"); });
-    run("f32 varlen many resets", [&] { testVarlenManyResets<float>(sf, 1e-6, "f32"); });
-    run("f32 varlen per sequence", [&] { testVarlenMatchesPerSequence<float>(sf, 1e-6, "f32"); });
-    run("f32 in place", [&] { testInPlace<float>(sf, "f32"); });
-    run("f32 chunk tails", [&] { testChunkTails<float>(sf, 1e-6); });
-    run("f32 dc gain", [&] { testDcGain<float>(sf, "f32"); });
-    run("f32 degenerate shapes", [&] { testDegenerateShapes<float>(sf, "f32"); });
+        run("f32 constant cutoff", [&] { testConstantCutoff<float>(sf, 1e-6, "f32"); });
+        run("f32 chunk size invariance", [&] { testChunkSizeInvariance<float>(sf, 1e-6, "f32"); });
+        run("f32 cutoff sweep", [&] { testSweepCutoff<float>(sf, 1e-6, "f32"); });
+        run("f32 varlen", [&] { testVarlen<float>(sf, 1e-6, "f32"); });
+        run("f32 varlen many resets", [&] { testVarlenManyResets<float>(sf, 1e-6, "f32"); });
+        run("f32 varlen per sequence", [&] { testVarlenMatchesPerSequence<float>(sf, 1e-6, "f32"); });
+        run("f32 in place", [&] { testInPlace<float>(sf, "f32"); });
+        run("f32 chunk tails", [&] { testChunkTails<float>(sf, 1e-6); });
+        run("f32 dc gain", [&] { testDcGain<float>(sf, "f32"); });
+        run("f32 degenerate shapes", [&] { testDegenerateShapes<float>(sf, "f32"); });
 
-    run("invalid arguments", [&] {
-        testBufferContract();
-        testInvalidArguments<double>();
-        testInvalidArguments<float>();
-    });
-    run("input aliases", [&] {
-        testInputAliases<float>(vdsp::Backend::Cpu);
-        testInputAliases<double>(vdsp::Backend::Cpu);
-    });
+        run("invalid arguments", [&] {
+            testBufferContract();
+            testInvalidArguments<double>();
+            testInvalidArguments<float>();
+        });
+        run("input aliases", [&] {
+            testInputAliases<float>(vdsp::Backend::Cpu);
+            testInputAliases<double>(vdsp::Backend::Cpu);
+        });
 
-    if (g_failures != 0) {
-        std::printf("%d FAILURE(S)\n", g_failures);
+        if (g_failures != 0) {
+            std::printf("%d FAILURE(S)\n", g_failures);
+            return 1;
+        }
+        std::printf("all tests passed\n");
+        return 0;
+    } catch (const std::exception &e) {
+        std::printf("FATAL: %s\n", e.what());
         return 1;
     }
-    std::printf("all tests passed\n");
-    return 0;
-  } catch (const std::exception &e) {
-    std::printf("FATAL: %s\n", e.what());
-    return 1;
-  }
 }

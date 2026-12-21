@@ -1,66 +1,20 @@
 #pragma once
 
-// Internal pipeline graph for vdsp::biquad (not part of the public API).
-//
-// The AOT Generator, JIT adapter and stage benchmark use this graph.
-//
-// The file is split into two halves, following Halide's algorithm/schedule
-// separation:
-//
-//   buildAlgorithm<T, AccT, Varlen, Gather>()  - pure Func definitions only
-//   scheduleCpu<...>(graph)                    - CPU schedule
-//   scheduleGpu<...>(graph)                    - GPU schedule (Metal/CUDA/...)
-//
-// T    is the sample type of the input/output buffers (float or double).
-// AccT is the type used for the per-sample recursion; CPU pipelines use double
-// (state carry is double regardless of T), GPU pipelines use float under the
-// biquad mixed-precision contract. Chunk coefficients and the chunk
-// boundary scan are always designed/computed in double on the host (the GPU
-// schedule keeps those stages on the host and rounds their values to AccT in
-// the coefF / chunkStateF staging Funcs before feeding the device).
-//
-// The reference recursion, transposed direct form II with coefficients
-// constant per chunk:
-//
-//   y[n] = b0 x[n] + d1
-//   d1'  = b1 x[n] - a1 y[n] + d2
-//   d2'  = b2 x[n] - a2 y[n]
-//
-// which is a linear state-space system
-//
-//   s[n+1] = A s[n] + B x[n],   y[n] = C s[n] + D x[n]
-//   A = [[-a1, 1], [-a2, 0]],  B = [b1 - a1*b0, b2 - a2*b0], C = [1, 0], D = b0
-//
-// Within chunk c the map is affine, s[end] = M_c * s[begin] + q_c, with
-// M_c = A_c^len and q_c the zero-state terminal state.  The chunk boundary
-// states are an exact affine scan, so the blockwise implementation reproduces
-// the serial recursion (up to floating point reassociation).
-//
-// Stage 1 (per chunk, parallel):   M_c, q_c              (tuple reductions)
-// Stage 2 (across chunks, serial): s_c = M_{c-1} s_{c-1} + q_{c-1}
-// Stage 3 (per chunk, parallel):   rerun the chunk filter starting from s_c
-//
-// varlen additionally selects out "crossing" chunks (chunks that contain
-// internal sequence boundaries) and splits them into pieces at those
-// boundaries.  Each piece is one constant-coefficient block: piece 0 continues
-// from the chunk's incoming state, every following piece starts from zero.  A
-// crossing chunk has M = 0 (the boundary discards the incoming state), its q
-// comes from its last piece, and its outputs are produced by a compact
-// piece-level kernel that the final gather merges back into sample order.
+// Each chunk maps its incoming state to M * state + q. Scan the maps in
+// double precision on the host, then rerun each chunk from its boundary state.
+// The recurrence uses double on CPU and float on GPU.
 
+#include "vdsp/biquad.hpp"
+#include <Halide.h>
+
+#include <numbers>
 #include <type_traits>
 #include <vector>
 
-#include "vdsp/biquad.hpp"
-#include "Halide.h"
-
-namespace vdsp {
-namespace detail {
+namespace vdsp::detail {
 
 using namespace Halide;
 
-// Halide has no implicit conversion from double to Expr (it is ambiguous
-// between the int and float constructors), so wrap double constants.
 inline Expr D(double v) {
     return Expr(v);
 }
@@ -77,10 +31,7 @@ inline Expr fastLnPositiveF64(Expr x, Expr exponentOffset = 0) {
                                        Expr(uint64_t{0x3fe6a09e667f3bcd}));
     const Expr u = (m - D(1.0)) / (m + D(1.0));
     const Expr w = u * u;
-    // Estrin's scheme for the degree-9 polynomial in w = u^2:
-    //   poly = sum_{k=0..9} w^k / (2k+1),  log(m) = 2*atanh(u) = (2u) * poly.
-    // The binary tree keeps the FMA dependency chain much shorter than the
-    // 10-deep serial Horner loop it replaces.
+    // Use Estrin evaluation for the degree-9 polynomial in w.
     const Expr w2 = w * w, w4 = w2 * w2, w8 = w4 * w4;
     const Expr even = (D(1.0) + w2 * D(1.0 / 5)) + w4 * (D(1.0 / 9) + w2 * D(1.0 / 13)) +
                       w8 * D(1.0 / 17);
@@ -109,25 +60,9 @@ inline Expr chunkQuotient(Expr n, Expr magic, Expr shift, const Target &target) 
     return select(magic == 0, n, cast<int32_t>(high >> cast<uint32_t>(shift)));
 }
 
-template<typename T>
-struct HalideScalarType;
-template<>
-struct HalideScalarType<float> {
-    static Type type() {
-        return Float(32);
-    }
-};
-template<>
-struct HalideScalarType<double> {
-    static Type type() {
-        return Float(64);
-    }
-};
-
 inline constexpr int logTile = 64;
 
 struct PipelineGraph {
-    // ---- algorithm Funcs -------------------------------------------------
     Func logLanes{"logLanes"}, pieceLogLanes{"pieceLogLanes"};
     Func tileLog{"tileLog"}, pieceTileLog{"pieceTileLog"};
     Func meanLog;     // per-chunk sum of logs of the cutoff (double, host)
@@ -137,18 +72,16 @@ struct PipelineGraph {
     Func chunkM;      // per-chunk M = A^len in the Chebyshev basis (double, host)
     Func chunkState;  // chunk boundary states from the affine scan (double, host)
     Func chunkStateF; // chunkState rounded to AccT (device-facing)
-    Func yc;          // chunk-major output (T)
+    Func yc;          // chunk-major output (AccT)
     Func out;         // final sample-order output
-    // varlen crossing pieces:
+
     Func meanLogPiece;  // per-piece sum of logs (double, host)
     Func pieceCoef;     // per-piece coefficients (double, host)
     Func pieceCoefF;    // pieceCoef rounded to AccT (device-facing)
     Func crossQ;        // terminal state of the last piece of a crossing chunk (AccT)
     Func crossOut;      // one output row per crossing chunk
 
-    // pure variables (stored so the schedule functions can use the same ones)
     Var n, c, j, p, k, ls{"ls"};
-    // domain sizes (Exprs over Params / buffer extents)
     Expr numSamples;
     Expr chunkSizeE;
     Expr numChunks;
@@ -157,116 +90,20 @@ struct PipelineGraph {
     std::vector<Argument> args;
 };
 
-// ---------------------------------------------------------------------------
-// Algorithm: buffer parameters, coefficient design and all Func definitions.
-// ---------------------------------------------------------------------------
-struct PipelineInputs {
-    ImageParam x, cutOff, chunkStart, chunkLen, chunkReset, crossIndex;
-    ImageParam pieceStart, pieceLen, crossChunk, crossLastPiece, crossPiece;
-    Expr sf, Q, chunkSize, chunkMagic, chunkShift, numChunks, numCross, numPieces, biquadType;
-    std::vector<Argument> args;
-};
-
-template<typename T, bool Varlen>
-PipelineInputs makeJitInputs() {
-    Param<double> sf("sf");
-    Param<double> Q("Q");
-    Param<int32_t> chunkSize("chunkSize");
-    Param<uint32_t> chunkMagic("chunkMagic");
-    Param<int32_t> chunkShift("chunkShift");
-    Param<int32_t> numChunks("numChunks");
-    Param<int32_t> biquadType("biquadType");
-
-    ImageParam x(HalideScalarType<T>::type(), 1, "x");
-    ImageParam cutOff(HalideScalarType<T>::type(), 1, "cutOff");
-    ImageParam chunkStart(Int(32), 1, "chunkStart");
-    ImageParam chunkLen(Int(32), 1, "chunkLen");
-    // varlen only.  The chunk grid stays global; chunks that contain internal
-    // sequence boundaries ("crossing" chunks) are selected out and every such
-    // chunk is split into pieces at its boundaries.  Each piece has its own
-    // coefficients; piece 0 continues from the chunk's incoming state (the tail
-    // of the previous sequence), pieces >= 1 start from zero state (heads of
-    // new sequences).
-    ImageParam chunkReset(UInt(8), 1, "chunkReset");
-    ImageParam crossIndex(Int(32), 1, "crossIndex");
-    ImageParam pieceStart(Int(32), 1, "pieceStart");
-    ImageParam pieceLen(Int(32), 1, "pieceLen");
-    ImageParam crossChunk(Int(32), 1, "crossChunk");
-    ImageParam crossLastPiece(Int(32), 1, "crossLastPiece");
-    // Piece ID indexed by (sample offset, crossing chunk).
-    ImageParam crossPiece(Int(32), 2, "crossPiece");
-    Param<int32_t> numCross("numCross");
-    Param<int32_t> numPieces("numPieces");
-    PipelineInputs in;
-    in.x = x;
-    in.cutOff = cutOff;
-    in.chunkStart = chunkStart;
-    in.chunkLen = chunkLen;
-    in.chunkReset = chunkReset;
-    in.crossIndex = crossIndex;
-    in.pieceStart = pieceStart;
-    in.pieceLen = pieceLen;
-    in.crossChunk = crossChunk;
-    in.crossLastPiece = crossLastPiece;
-    in.crossPiece = crossPiece;
-    in.sf = sf;
-    in.Q = Q;
-    in.chunkSize = chunkSize;
-    in.chunkMagic = chunkMagic;
-    in.chunkShift = chunkShift;
-    in.numChunks = numChunks;
-    in.numCross = numCross;
-    in.numPieces = numPieces;
-    in.biquadType = biquadType;
-    in.args = {x, cutOff, chunkStart, chunkLen, chunkReset};
-    if constexpr (Varlen) {
-        in.args.push_back(crossIndex);
-        in.args.push_back(pieceStart);
-        in.args.push_back(pieceLen);
-        in.args.push_back(crossChunk);
-        in.args.push_back(crossLastPiece);
-        in.args.push_back(crossPiece);
-    }
-    in.args.push_back(sf);
-    in.args.push_back(Q);
-    in.args.push_back(chunkSize);
-    in.args.push_back(chunkMagic);
-    in.args.push_back(chunkShift);
-    in.args.push_back(numChunks);
-    if constexpr (Varlen) {
-        in.args.push_back(numCross);
-        in.args.push_back(numPieces);
-    }
-    in.args.push_back(biquadType);
-
-    return in;
-}
-
-template<typename T, typename AccT, bool Varlen, bool Gather = true>
-PipelineGraph buildAlgorithm(const Target &target, const PipelineInputs &in = makeJitInputs<T, Varlen>()) {
+// Generator inputs and JIT parameters bind to the same ImageParam and Expr types.
+template<typename T, typename AccT, bool Varlen, bool Gather>
+PipelineGraph buildAlgorithm(const Target &target, const auto &in) {
     static_assert(!Varlen || Gather, "varlen requires gather");
     Var n("n"), c("c"), j("j"), p("p"), k("k");
-    const auto &x = in.x;
-    const auto &cutOff = in.cutOff;
-    const auto &chunkStart = in.chunkStart;
-    const auto &chunkLen = in.chunkLen;
-    const auto &chunkReset = in.chunkReset;
-    const auto &crossIndex = in.crossIndex;
-    const auto &pieceStart = in.pieceStart;
-    const auto &pieceLen = in.pieceLen;
-    const auto &crossChunk = in.crossChunk;
-    const auto &crossLastPiece = in.crossLastPiece;
-    const auto &crossPiece = in.crossPiece;
-    const auto &sf = in.sf;
-    const auto &Q = in.Q;
-    const auto &chunkSize = in.chunkSize;
-    const auto &numChunks = in.numChunks;
-    const auto &numCross = in.numCross;
-    const auto &numPieces = in.numPieces;
-    const auto &biquadType = in.biquadType;
-    // The crossing kernel runs only when both domains are nonempty.
+    const ImageParam x = in.x, cutOff = in.cutOff;
+    const ImageParam chunkStart = in.chunkStart, chunkLen = in.chunkLen, chunkReset = in.chunkReset;
+    const ImageParam crossIndex = in.crossIndex, pieceStart = in.pieceStart, pieceLen = in.pieceLen;
+    const ImageParam crossChunk = in.crossChunk, crossLastPiece = in.crossLastPiece;
+    const ImageParam crossPiece = in.crossPiece;
+    const Expr sf = in.sf, Q = in.Q, chunkSize = in.chunkSize;
+    const Expr chunkMagic = in.chunkMagic, chunkShift = in.chunkShift, numChunks = in.numChunks;
+    const Expr numCross = in.numCross, numPieces = in.numPieces, biquadType = in.biquadType;
 
-    // Wrap a value into the recursion type of this instantiation.
     auto ac = [&](const Expr &e) { return cast<AccT>(e); };
     auto K = [&](double v) { return cast<AccT>(D(v)); };
     // Keep the rerun recurrence in the same order for standalone and
@@ -290,17 +127,14 @@ PipelineGraph buildAlgorithm(const Target &target, const PipelineInputs &in = ma
     graph.numCross = numCross;
     graph.numPieces = numPieces;
 
-    // ---- per-chunk cutoff: sum of logs of the per-sample cutoff (double) ---
     graph.meanLog = Func("meanLog");
 
     auto sampleIndex = [&](Expr offset) {
         // Starts and lengths partition [0, N). Only the last chunk can be short.
         return unsafe_promise_clamped(startE + select(offset < lenE, offset, 0), 0, N - 1);
     };
-    // For each complete tile, accumulate mantissa products and exact binary
-    // exponent sums in parallel. All 64 mantissas are in [1, 2), so the
-    // combined product is below 2^64 for every valid input. Uniform tiles
-    // repeat one log in sample order to preserve scalar rounding at low cutoff.
+    // Each full tile multiplies 64 mantissas in [1, 2) and sums their exponents.
+    // Uniform tiles repeat one log in sample order to preserve low-cutoff rounding.
     auto accumulateLog = [&](Func f, Func partial, Func tileLog, Var block, Expr start, Expr length) {
         const Var ls = graph.ls, tile("tile");
         const int lanes = target.natural_vector_size(Float(64));
@@ -349,12 +183,11 @@ PipelineGraph buildAlgorithm(const Target &target, const PipelineInputs &in = ma
     };
     accumulateLog(graph.meanLog, graph.logLanes, graph.tileLog, c, startE, lenE);
 
-    // ---- RBJ coefficient design (double, one trig pass per block) ---------
-    // Clamp the geometric mean before coefficient design.
+    // Clamp the geometric mean before RBJ coefficient design.
     auto designCoeffs = [&](const Expr &logSum, const Expr &count) {
         const Expr fc = clamp(exp(logSum / cast<double>(count)), sf * D(1e-9),
                               sf * D(0.5) * D(1.0 - 1e-6));
-        const Expr w0 = D(2.0 * 3.14159265358979323846) * fc / sf;
+        const Expr w0 = D(2.0 * std::numbers::pi) * fc / sf;
         const Expr cw = cos(w0);
         const Expr sw = sin(w0);
         const Expr alpha = sw / (D(2.0) * Q);
@@ -370,15 +203,13 @@ PipelineGraph buildAlgorithm(const Target &target, const PipelineInputs &in = ma
     graph.coef = Func("coef");  // (b0, b1, b2, a1, a2)
     graph.coef(c) = designCoeffs(graph.meanLog(c), lenE);
 
-    // Double-precision accessors: used by the host-side chunk map (M).
     auto b0 = [&](const Expr &chunk) { return graph.coef(chunk)[0]; };
     auto b1 = [&](const Expr &chunk) { return graph.coef(chunk)[1]; };
     auto b2 = [&](const Expr &chunk) { return graph.coef(chunk)[2]; };
     auto a1 = [&](const Expr &chunk) { return graph.coef(chunk)[3]; };
     auto a2 = [&](const Expr &chunk) { return graph.coef(chunk)[4]; };
 
-    // Device-facing copy of the coefficients: rounded to AccT on the host
-    // (CPU: identity, GPU: double design -> float values for the device).
+    // Round coefficients to the recurrence type on the host.
     graph.coefF = Func("coefF");
     graph.coefF(c) = Tuple(ac(b0(c)), ac(b1(c)), ac(b2(c)), ac(a1(c)), ac(a2(c)));
     auto cb0 = [&](const Expr &chunk) { return graph.coefF(chunk)[0]; };
@@ -387,7 +218,6 @@ PipelineGraph buildAlgorithm(const Target &target, const PipelineInputs &in = ma
     auto ca1 = [&](const Expr &chunk) { return graph.coefF(chunk)[3]; };
     auto ca2 = [&](const Expr &chunk) { return graph.coefF(chunk)[4]; };
 
-    // ---- per-piece coefficients (varlen only, double + AccT copy) ---------
     graph.meanLogPiece = Func("meanLogPiece");
     graph.pieceCoef = Func("pieceCoef");
     graph.pieceCoefF = Func("pieceCoefF");
@@ -405,7 +235,6 @@ PipelineGraph buildAlgorithm(const Target &target, const PipelineInputs &in = ma
     auto pa1 = [&](const Expr &piece) { return graph.pieceCoefF(piece)[3]; };
     auto pa2 = [&](const Expr &piece) { return graph.pieceCoefF(piece)[4]; };
 
-    // ---- stage 1a: zero-state terminal state q per chunk (AccT) -----------
     // Only the last chunk can be short and its terminal state is unused.
     // Reading its first sample for the padding keeps all accesses in range.
     graph.chunkQ = Func("chunkQ");
@@ -416,17 +245,8 @@ PipelineGraph buildAlgorithm(const Target &target, const PipelineInputs &in = ma
     graph.chunkQ(c) = Tuple(cb1(c) * xm - ca1(c) * ym + graph.chunkQ(c)[1],
                             cb2(c) * xm - ca2(c) * ym);
 
-    // ---- stage 1b: M = A^len via Chebyshev-basis fast exponentiation ------
-    // For the companion matrix A, A^n = mc_n A + md_n I.  In that basis
-    // composition (matrix product) and squaring are
-    //
-    //   (c1 A + d1 I)(c2 A + d2 I)
-    //       = (c1 d2 + d1 c2 - a1 c1 c2) A + (d1 d2 - a2 c1 c2) I
-    //   (c A + d I)^2 = c (2 d - a1 c) A + (d^2 - a2 c^2) I
-    //
-    // so repeated squaring over the bits of len costs a handful of flops per
-    // chunk instead of 4 extra per-sample recursions.  This stays double (it
-    // runs on the host in the GPU schedule).
+    // Compute M = A^len by repeated squaring in the basis (A, I).
+    // The companion matrix satisfies A^2 = -a1 A - a2 I.
     graph.chunkM = Func("chunkM");
     graph.chunkM(c) = Tuple(D(0.0), D(1.0), D(1.0), D(0.0));  // (mc, md, pc, pd)
     RDom rb(0, 31);
@@ -442,7 +262,6 @@ PipelineGraph buildAlgorithm(const Target &target, const PipelineInputs &in = ma
         pc_old * (D(2.0) * pd_old - a1(c) * pc_old),
         pd_old * pd_old - a2(c) * pc_old * pc_old);
 
-    // ---- crossing chunks: q from the last piece, starting from zero ------
     graph.crossQ = Func("crossQ");
     if constexpr (Varlen) {
         graph.crossQ(k) = Tuple(K(0.0), K(0.0));
@@ -458,7 +277,7 @@ PipelineGraph buildAlgorithm(const Target &target, const PipelineInputs &in = ma
             pb2(lp) * xq - pa2(lp) * yq);
     }
 
-    // ---- stage 2: exact affine scan over chunk boundary states (double) ---
+    // Scan the chunk maps in double precision.
     graph.chunkState = Func("chunkState");
     graph.chunkState(c) = Tuple(D(0.0), D(0.0));
     RDom rs(1, numChunks - 1);
@@ -466,9 +285,7 @@ PipelineGraph buildAlgorithm(const Target &target, const PipelineInputs &in = ma
     Expr mc = graph.chunkM(prev)[0];
     Expr md = graph.chunkM(prev)[1];
     if constexpr (Varlen) {
-        // A crossing chunk discards the incoming state at its internal
-        // boundary, so its map is M = 0 and q comes from crossQ.  A chunk that
-        // starts exactly on a sequence boundary is reset before being used.
+        // An internal reset makes M zero. The last piece supplies q.
         const Expr cross = crossIndex(prev) >= 0;
         const Expr ci = clamp(crossIndex(prev), 0, numCross - 1);
         const Expr q0 = cast<double>(select(cross, graph.crossQ(ci)[0], graph.chunkQ(prev)[0]));
@@ -488,10 +305,7 @@ PipelineGraph buildAlgorithm(const Target &target, const PipelineInputs &in = ma
         const Expr m01 = mc;
         const Expr m10 = -a2(prev) * mc;
         const Expr m11 = md;
-        // A chunk that starts on a sequence boundary is reset before use. This
-        // matches the varlen scan for the numCross == 0 case, so the varlen
-        // entry points can reuse the direct/gather kernels there. Single-sequence
-        // calls pass an all-zero reset buffer and keep the original behavior.
+        // Aligned batches only need the reset mask. Single sequences pass zeros.
         graph.chunkState(rs) = Tuple(
             select(chunkReset(rs) != 0, D(0.0),
                    m00 * graph.chunkState(prev)[0] + m01 * graph.chunkState(prev)[1] +
@@ -501,16 +315,12 @@ PipelineGraph buildAlgorithm(const Target &target, const PipelineInputs &in = ma
                        cast<double>(graph.chunkQ(prev)[1])));
     }
 
-    // Device-facing copy of the scan state (AccT).  CPU: identity; GPU: the
-    // double scan state is rounded to float once, before the device stages.
+    // Round the boundary state once before the device stages.
     graph.chunkStateF = Func("chunkStateF");
     graph.chunkStateF(c) = Tuple(ac(graph.chunkState(c)[0]), ac(graph.chunkState(c)[1]));
 
-    // ---- stage 3: rerun each chunk from its boundary state ----------------
-    // Reuse the final two destinations as d1 and d2. A multi-scatter reads
-    // both old states before writing either new state. The final update
-    // replaces these two slots with their actual outputs. For length one
-    // the slots coincide and both final stores write the same sample.
+    // Store d1 and d2 in the last two output slots until the final update.
+    // Scatter reads both states before either write. For length one, the slots coincide.
     auto rerun = [&](Func y, Var block, Expr chunk, bool crossing) {
         const Expr first = unsafe_promise_clamped(max(chunkSize - 2, 0), 0, chunkSize - 1);
         const Expr last = chunkSize - 1;
@@ -529,7 +339,10 @@ PipelineGraph buildAlgorithm(const Target &target, const PipelineInputs &in = ma
                 const Expr reset = (pos != 0) && (sample == pieceStart(id));
                 d1 = select(reset, K(0.0), d1);
                 d2 = select(reset, K(0.0), d2);
-                b = pb0(id); bOne = pb1(id); aOne = pa1(id); aTwo = pa2(id);
+                b = pb0(id);
+                bOne = pb1(id);
+                aOne = pa1(id);
+                aTwo = pa2(id);
             }
             const Expr value = strictFp(b * xx + d1);
             return Tuple(value, strictFp(bOne * xx - aOne * value + d2),
@@ -574,7 +387,7 @@ PipelineGraph buildAlgorithm(const Target &target, const PipelineInputs &in = ma
     // delay writeback until the input and any overlapping cutoff are consumed.
     if constexpr (Gather) {
         const Expr idx = unsafe_promise_clamped(
-            chunkQuotient(n, in.chunkMagic, in.chunkShift, target), 0, numChunks - 1);
+            chunkQuotient(n, chunkMagic, chunkShift, target), 0, numChunks - 1);
         const Expr offset = unsafe_promise_clamped(n - idx * chunkSize, 0, chunkSize - 1);
         Expr value = graph.yc(offset, idx);
         if constexpr (Varlen) {
@@ -590,7 +403,6 @@ PipelineGraph buildAlgorithm(const Target &target, const PipelineInputs &in = ma
         graph.out = Func("out");
         graph.out(j, c) = cast<T>(graph.yc(j, c));
     }
-    graph.args = in.args;
     return graph;
 }
 
@@ -624,7 +436,7 @@ void scheduleCpu(PipelineGraph &g, const Target &target) {
     scheduleHost<Varlen>(g, target);
     constexpr auto guard = TailStrategy::GuardWithIf;
     const int lanes = target.natural_vector_size(Float(64));
-    const int outLanes = target.natural_vector_size(halide_type_of<T>());
+    const int outLanes = target.natural_vector_size(Halide::type_of<T>());
     g.chunkQ.compute_root().bound(g.c, 0, g.numChunks)
         .parallel(g.c, 64, guard);
     // The outer loop counts vectors. Keep 64 chunks per task, including
@@ -682,32 +494,50 @@ void scheduleGpu(PipelineGraph &g, const Target &target) {
     if constexpr (Gather) device(g.out, g.n, g.numSamples);
 }
 
-// ---------------------------------------------------------------------------
-// Convenience wrappers.
-// ---------------------------------------------------------------------------
-
-// CPU-scheduled graph, double recursion state (the portable library path).
-template<typename T, bool Varlen, bool Gather = true>
-PipelineGraph buildPipelineGraph(const Target &target = get_host_target()) {
-    PipelineGraph graph = buildAlgorithm<T, double, Varlen, Gather>(target);
-    scheduleCpu<T, double, Varlen, Gather>(graph, target);
-    return graph;
-}
-
-// Build + schedule for an explicit target.  A GPU target uses the GPU schedule
-// only for a float recursion (AccT = float, the supported GPU policy); all
-// other combinations use the CPU schedule with double recursion.
 template<typename T, typename AccT, bool Varlen, bool Gather>
-Callable compilePipeline(const Target &target) {
-    PipelineGraph graph = buildAlgorithm<T, AccT, Varlen, Gather>(target);
-    constexpr bool kRecursionIsFloat = std::is_same_v<AccT, float>;
-    if (kRecursionIsFloat && target.has_gpu_feature()) {
+PipelineGraph buildPipeline(const Target &target, const auto &in) {
+    auto graph = buildAlgorithm<T, AccT, Varlen, Gather>(target, in);
+    if (target.has_gpu_feature()) {
         scheduleGpu<T, AccT, Varlen, Gather>(graph, target);
     } else {
         scheduleCpu<T, AccT, Varlen, Gather>(graph, target);
     }
+    return graph;
+}
+
+// The stage benchmark uses the CPU graph with double recurrence by default.
+template<typename T, bool Varlen, bool Gather = true, typename AccT = double>
+PipelineGraph buildPipelineGraph(const Target &target = get_host_target()) {
+    struct JitInputs {
+        ImageParam x{Halide::type_of<T>(), 1, "x"}, cutOff{Halide::type_of<T>(), 1, "cutOff"};
+        ImageParam chunkStart{Int(32), 1, "chunkStart"}, chunkLen{Int(32), 1, "chunkLen"};
+        ImageParam chunkReset{UInt(8), 1, "chunkReset"}, crossIndex{Int(32), 1, "crossIndex"};
+        ImageParam pieceStart{Int(32), 1, "pieceStart"}, pieceLen{Int(32), 1, "pieceLen"};
+        ImageParam crossChunk{Int(32), 1, "crossChunk"}, crossLastPiece{Int(32), 1, "crossLastPiece"};
+        ImageParam crossPiece{Int(32), 2, "crossPiece"};
+        Param<double> sf{"sf"}, Q{"Q"};
+        Param<int32_t> chunkSize{"chunkSize"};
+        Param<uint32_t> chunkMagic{"chunkMagic"};
+        Param<int32_t> chunkShift{"chunkShift"}, numChunks{"numChunks"}, numCross{"numCross"},
+            numPieces{"numPieces"}, biquadType{"biquadType"};
+    } in;
+    auto graph = buildPipeline<T, AccT, Varlen, Gather>(target, in);
+    auto &args = graph.args;
+    args = {in.x, in.cutOff, in.chunkStart, in.chunkLen, in.chunkReset};
+    if constexpr (Varlen) {
+        args.insert(args.end(), {in.crossIndex, in.pieceStart, in.pieceLen, in.crossChunk,
+                                 in.crossLastPiece, in.crossPiece});
+    }
+    args.insert(args.end(), {in.sf, in.Q, in.chunkSize, in.chunkMagic, in.chunkShift, in.numChunks});
+    if constexpr (Varlen) args.insert(args.end(), {in.numCross, in.numPieces});
+    args.push_back(in.biquadType);
+    return graph;
+}
+
+template<typename T, typename AccT, bool Varlen, bool Gather>
+Callable compilePipeline(const Target &target) {
+    auto graph = buildPipelineGraph<T, Varlen, Gather, AccT>(target);
     return graph.out.compile_to_callable(graph.args, target);
 }
 
-}  // namespace detail
-}  // namespace vdsp
+}  // namespace vdsp::detail
