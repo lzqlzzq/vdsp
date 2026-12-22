@@ -1,0 +1,5 @@
+add_executable(fir_test test.cpp)
+target_link_libraries(fir_test PRIVATE vdsp::vdsp Threads::Threads)
+add_test(NAME fir_test COMMAND fir_test)
+add_test(NAME fir_gpu_test COMMAND fir_test --gpu)
+set_tests_properties(fir_gpu_test PROPERTIES SKIP_RETURN_CODE 77)
