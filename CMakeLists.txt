@@ -73,6 +73,7 @@ endif()
 include(cmake/VdspOperators.cmake)
 add_subdirectory(src/biquad)
 add_subdirectory(src/sinc_interp)
+add_subdirectory(src/fir)
 add_subdirectory(src/utils)
 
 if(BUILD_TESTING)

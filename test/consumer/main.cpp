@@ -1,3 +1,4 @@
+#include <vdsp/fir.hpp>
 #include <vdsp/biquad.hpp>
 #include <vdsp/sinc_interp.hpp>
 #include <vdsp/varlen.hpp>
@@ -24,6 +25,10 @@ bool varlenConsumer() {
 }
 
 int main() {
+    Halide::Runtime::Buffer<float> signal(9), cutoff(9);
+    signal.fill(1); cutoff.fill(2);
+    auto filtered = vdsp::fir::lowpass(signal, cutoff, 10, 9, 3);
+    if (filtered.width() != 9 || !std::isfinite(filtered(4))) return 1;
     if (!varlenConsumer<float>() || !varlenConsumer<double>() ||
         !varlenConsumer<std::int32_t>() || !varlenConsumer<std::uint32_t>() ||
         !varlenConsumer<std::int64_t>() || !varlenConsumer<std::uint64_t>()) return 1;

@@ -15,10 +15,18 @@ of `vdsp`.
 
 ## Operator Contracts
 
+- [Blockwise time-varying FIR filters](operators/fir.md)
+
 - [Operator contracts](operators/) — per-operator specifications
   (`docs/operators/<operator>.md`) defining supported types, mathematical
   equations, boundary and padding modes, residency rules, accuracy thresholds,
   and benchmark protocols.
+
+## Architecture Decisions
+
+- [Operator namespaces](adr/0001-operator-namespaces.md)
+- [Expression-template pipeline graphs](adr/0002-expression-template-pipeline-graphs.md)
+- [Checked baseline-ISA promise verification](adr/0003-checked-sse2-promise-verification.md)
 
 ## Project Guides
 
