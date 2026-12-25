@@ -284,31 +284,72 @@ void BiquadOp::validate(Backend backend, std::int32_t total,
     }
 }
 
-template<Sample T>
-void BiquadOp::run_single(Backend backend, vdsp::Buffer<T> &out, const vdsp::Buffer<T> &in,
-                          const BiquadParams &params, ExecutionFrame &frame) const {
-    execute_biquad<T>(backend, out, in, {}, params, frame);
-}
+namespace {
 
 template<Sample T>
-void BiquadOp::run_packed(Backend backend, vdsp::Buffer<T> &out, const vdsp::Buffer<T> &in,
-                          std::span<const std::size_t> indices, const BiquadParams &params,
-                          ExecutionFrame &frame) const {
-    execute_biquad<T>(backend, out, in, indices, params, frame);
+class BiquadPrimitive final : public Primitive<T> {
+public:
+    BiquadPrimitive(ControlRef<T> cutOff, double sf, double Q, std::size_t chunkSize, Type type)
+        : cutOff_(std::move(cutOff)), sf_(sf), Q_(Q), chunkSize_(chunkSize), type_(type) {}
+
+    bool can_alias_io() const noexcept override { return true; }
+    bool prefers_own_allocation() const noexcept override { return true; }
+
+    bool aliases_control(const BufferStorage *dst) const noexcept override {
+        return buffers_alias(cutOff_.storage(), dst);
+    }
+
+    NodePlan plan(Backend backend, std::span<const ClockDomain> inputs) const override {
+        const auto &in = inputs.front();
+        if (const auto *idx = cutOff_.indices(); idx && !std::ranges::equal(*idx, in.indices)) {
+            invalid("biquad", "packed cutoff indices must match signal indices");
+        }
+        BiquadOp::validate<T>(backend, in.length, in.indices, params());
+        return preserve_domain(in);
+    }
+
+private:
+    const ControlRef<T> cutOff_;
+    const double sf_, Q_;
+    const std::size_t chunkSize_;
+    const Type type_;
+
+    BiquadParams params() const noexcept {
+        return {cutOff_.storage(), sf_, Q_, chunkSize_, static_cast<std::uint8_t>(type_)};
+    }
+
+    void eval_single(Backend backend, SignalBuffers<T> inputs, const NodePlan &,
+                     vdsp::Buffer<T> &out, ExecutionFrame &frame) const override {
+        execute_biquad(backend, out, *inputs[0], {}, params(), frame);
+    }
+
+    void eval_packed(Backend backend, SignalBuffers<T> inputs, std::span<const ClockDomain> domains,
+                     const NodePlan &, vdsp::Buffer<T> &out, ExecutionFrame &frame) const override {
+        execute_biquad(backend, out, *inputs[0], domains[0].indices, params(), frame);
+    }
+};
+
+}  // namespace
+}  // namespace vdsp::detail
+
+namespace vdsp::biquad::detail {
+
+template<Sample T, bool Packed>
+BasicExpr<T, Packed> make_biquad_expr(BasicExpr<T, Packed> in, ControlRef<T> cutOff,
+                                     double sf, double Q, std::size_t chunkSize, Type type) {
+    return vdsp::detail::make_prim_node<T, Packed>(
+        vdsp::detail::BiquadPrimitive<T>(std::move(cutOff), sf, Q, chunkSize, type), in);
 }
 
-#define VDSP_INSTANTIATE_BIQUAD(T)                                                                      \
-    template void BiquadOp::validate<T>(Backend, std::int32_t, std::span<const std::size_t>,            \
-                                        const BiquadParams &);                                          \
-    template void BiquadOp::run_single<T>(Backend, vdsp::Buffer<T> &, const vdsp::Buffer<T> &,          \
-                                          const BiquadParams &, ExecutionFrame &) const;                \
-    template void BiquadOp::run_packed<T>(Backend, vdsp::Buffer<T> &, const vdsp::Buffer<T> &,          \
-                                          std::span<const std::size_t>, const BiquadParams &,           \
-                                          ExecutionFrame &) const;
+#define VDSP_INSTANTIATE_BIQUAD(T, P)                                                        \
+    template BasicExpr<T, P> make_biquad_expr(BasicExpr<T, P>, ControlRef<T>, double, double, \
+                                              std::size_t, Type);
 
-VDSP_INSTANTIATE_BIQUAD(float)
-VDSP_INSTANTIATE_BIQUAD(double)
+VDSP_INSTANTIATE_BIQUAD(float, false)
+VDSP_INSTANTIATE_BIQUAD(float, true)
+VDSP_INSTANTIATE_BIQUAD(double, false)
+VDSP_INSTANTIATE_BIQUAD(double, true)
 
 #undef VDSP_INSTANTIATE_BIQUAD
 
-}  // namespace vdsp::detail
+}  // namespace vdsp::biquad::detail

@@ -1,8 +1,6 @@
 #pragma once
 
-#include "expr/execution_frame.hpp"
-#include "expr/operator_base.hpp"
-#include "vdsp/buffer.hpp"
+#include "expr/primitive.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -21,7 +19,7 @@ struct InterpSincParams {
     std::int32_t outLen = 0;
 };
 
-struct InterpSincOp : OperatorBase<InterpSincOp> {
+struct InterpSincOp {
     template<Sample T>
     static std::int32_t plan_single(Backend backend, std::int32_t inLen,
                                     const InterpSincParams &params);

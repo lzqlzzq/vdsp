@@ -13,8 +13,8 @@ of `vdsp`.
   and `vdsp::PackedBuffer<T>`, copy-first vs zero-copy rvalue/inplace semantics,
   sequence-start `indices` conventions, `unpack(inplace)`, and allocation
   lifetime (`src/buffer/`).
-- [Expression-template pipelines](expr.md) — `<vdsp/expr.hpp>`, stack-allocated
-  CRTP expressions, pipe chaining (`|`, `|=`), 1D elementwise arithmetic, DAG
+- [Expression-template pipelines](expr.md) — `<vdsp/expr.hpp>`, concrete
+  `Expr<T>` and `PackedExpr<T>` handles, pipe chaining (`|`, `|=`), 1D elementwise arithmetic, DAG
   deduplication, affine linear-combination folding, and alias-safe evaluation
   (`src/expr/`, `src/pointwise/`).
 

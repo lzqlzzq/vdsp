@@ -5,6 +5,7 @@
 
 namespace vdsp::detail::fir {
 using namespace Halide;
+using Halide::Expr;
 inline Expr chunkQuotient(Expr n, Expr magic, Expr shift, const Target &target) {
     const Expr a = cast<uint32_t>(n);
     Expr high;

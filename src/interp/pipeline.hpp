@@ -10,6 +10,7 @@
 namespace vdsp::detail::interp {
 
 using namespace Halide;
+using Halide::Expr;
 
 inline Expr mulHigh(Expr a, Expr b, bool metal) {
     if (!metal) return cast<uint32_t>((cast<uint64_t>(a) * cast<uint64_t>(b)) >> 32);

@@ -443,8 +443,7 @@ void InterpSincOp::run_single(Backend backend, vdsp::Buffer<T> &out, const vdsp:
     HostScratch<T> local;
     if (!params.hasRatioBuffer) {
         const FixedClock clock(kSingleOp, params.ratio);
-        const int32_t count =
-            params.outLen > 0 ? params.outLen : clock.count(kSingleOp, static_cast<std::size_t>(n));
+        const int32_t count = params.outLen;
         if (clock.usesTable(taps)) {
             enqueue_interp<Mode::Table, false>(out, in, taps, padMode, count, local, backend, frame,
                                                &clock);
@@ -455,7 +454,7 @@ void InterpSincOp::run_single(Backend backend, vdsp::Buffer<T> &out, const vdsp:
         enqueue_interp<Mode::Farrow, false>(out, in, taps, padMode, count, grid, backend, frame);
     } else {
         const auto *r = reinterpret_cast<const T *>(params.ratios->halide.data());
-        const int32_t count = params.outLen > 0 ? params.outLen : outputCount(kSingleOp, r, n);
+        const int32_t count = params.outLen;
         auto &grid = scratchFor(local, count);
         fillGrid<false>(grid, r, 0, n);
         enqueue_interp<Mode::Farrow, false>(out, in, taps, padMode, count, grid, backend, frame);
@@ -475,15 +474,7 @@ void InterpSincOp::run_packed(Backend backend, vdsp::Buffer<T> &out, const vdsp:
     HostScratch<T> local;
     if (!params.hasRatioBuffer) {
         const FixedClock clock(kPackedOp, params.ratio);
-        int32_t count = params.outLen;
-        if (count <= 0) {
-            count = 0;
-            for (std::size_t c = 0; c < blocks; ++c) {
-                const std::size_t end =
-                    c + 1 < blocks ? inIndices[c + 1] : static_cast<std::size_t>(n);
-                count += clock.count(kPackedOp, end - inIndices[c]);
-            }
-        }
+        const int32_t count = params.outLen;
         const bool table = clock.usesTable(taps);
         auto &grid = scratchFor(local, count, blocks, table);
         for (std::size_t c = 0; c < blocks; ++c) {
@@ -508,16 +499,7 @@ void InterpSincOp::run_packed(Backend backend, vdsp::Buffer<T> &out, const vdsp:
         }
     } else {
         const auto *r = reinterpret_cast<const T *>(params.ratios->halide.data());
-        int32_t count = params.outLen;
-        if (count <= 0) {
-            count = 0;
-            for (std::size_t c = 0; c < blocks; ++c) {
-                const std::size_t end =
-                    c + 1 < blocks ? inIndices[c + 1] : static_cast<std::size_t>(n);
-                count += outputCount(kPackedOp, r + inIndices[c],
-                                     static_cast<int32_t>(end - inIndices[c]));
-            }
-        }
+        const int32_t count = params.outLen;
         auto &grid = scratchFor(local, count, blocks, false);
         for (std::size_t c = 0; c < blocks; ++c) {
             const std::size_t end = c + 1 < blocks ? inIndices[c + 1] : static_cast<std::size_t>(n);
@@ -530,25 +512,99 @@ void InterpSincOp::run_packed(Backend backend, vdsp::Buffer<T> &out, const vdsp:
     }
 }
 
-#define VDSP_INSTANTIATE_INTERP_OP(T)                                                                   \
-    template std::int32_t InterpSincOp::plan_single<T>(Backend, std::int32_t,                           \
-                                                       const InterpSincParams &);                       \
-    template std::int32_t InterpSincOp::plan_packed<T>(Backend, std::int32_t,                           \
-                                                       std::span<const std::size_t>,                    \
-                                                       const InterpSincParams &,                        \
-                                                       std::vector<std::size_t> &);                     \
-    template void InterpSincOp::run_single<T>(Backend, vdsp::Buffer<T> &, const vdsp::Buffer<T> &,      \
-                                              const InterpSincParams &, ExecutionFrame &) const;        \
-    template void InterpSincOp::run_packed<T>(Backend, vdsp::Buffer<T> &, const vdsp::Buffer<T> &,      \
-                                              std::span<const std::size_t>,                             \
-                                              const InterpSincParams &, ExecutionFrame &) const;
+namespace {
 
-VDSP_INSTANTIATE_INTERP_OP(float)
-VDSP_INSTANTIATE_INTERP_OP(double)
+template<Sample T>
+class SincInterpPrimitive final : public Primitive<T> {
+public:
+    SincInterpPrimitive(std::optional<ControlRef<T>> ratios, double fixedRatio,
+                        std::size_t taps, vdsp::interp::Padding padding)
+        : ratios_(std::move(ratios)), fixedRatio_(fixedRatio), taps_(taps), padding_(padding) {}
 
-#undef VDSP_INSTANTIATE_INTERP_OP
+    bool aliases_control(const BufferStorage *dst) const noexcept override {
+        return ratios_ && buffers_alias(ratios_->storage(), dst);
+    }
 
+    NodePlan plan(Backend backend, std::span<const ClockDomain> inputs) const override {
+        const auto &in = inputs.front();
+        if (ratios_) {
+            const auto *idx = ratios_->indices();
+            if (idx && !std::ranges::equal(*idx, in.indices)) {
+                invalid("interp", "packed ratios indices must match signal indices");
+            }
+        }
+        NodePlan result;
+        if (in.packed && in.indices.size() > 1) {
+            result.outLen = InterpSincOp::plan_packed<T>(backend, in.length, in.indices,
+                                                         params(), result.outIndices);
+        } else {
+            result.outLen = InterpSincOp::plan_single<T>(backend, in.length, params());
+            if (in.packed) result.borrowedIndices = in.indices;
+        }
+        return result;
+    }
+
+private:
+    const std::optional<ControlRef<T>> ratios_;
+    const double fixedRatio_;
+    const std::size_t taps_;
+    const vdsp::interp::Padding padding_;
+
+    InterpSincParams params() const noexcept {
+        return {fixedRatio_, ratios_ ? ratios_->storage() : nullptr, taps_,
+                static_cast<std::uint8_t>(padding_), ratios_.has_value()};
+    }
+
+    InterpSincParams planned_params(const NodePlan &plan) const noexcept {
+        auto p = params();
+        p.outLen = plan.outLen;
+        p.outIndices = plan.indices();
+        return p;
+    }
+
+    void eval_single(Backend backend, SignalBuffers<T> inputs, const NodePlan &plan,
+                     vdsp::Buffer<T> &out, ExecutionFrame &frame) const override {
+        InterpSincOp{}.run_single(backend, out, *inputs[0], planned_params(plan), frame);
+    }
+
+    void eval_packed(Backend backend, SignalBuffers<T> inputs, std::span<const ClockDomain> domains,
+                     const NodePlan &plan, vdsp::Buffer<T> &out, ExecutionFrame &frame) const override {
+        InterpSincOp{}.run_packed(backend, out, *inputs[0], domains[0].indices,
+                                  planned_params(plan), frame);
+    }
+};
+
+}  // namespace
 }  // namespace vdsp::detail
+
+namespace vdsp::interp::detail {
+
+template<Sample T, bool Packed>
+BasicExpr<T, Packed> make_sinc_fixed_expr(BasicExpr<T, Packed> in, double ratio,
+                                         std::size_t taps, Padding padding) {
+    return vdsp::detail::make_prim_node<T, Packed>(
+        vdsp::detail::SincInterpPrimitive<T>(std::nullopt, ratio, taps, padding), in);
+}
+
+template<Sample T, bool Packed>
+BasicExpr<T, Packed> make_sinc_var_expr(BasicExpr<T, Packed> in, ControlRef<T> ratios,
+                                       std::size_t taps, Padding padding) {
+    return vdsp::detail::make_prim_node<T, Packed>(
+        vdsp::detail::SincInterpPrimitive<T>(std::move(ratios), 0.0, taps, padding), in);
+}
+
+#define VDSP_INSTANTIATE_SINC(T, P)                                                          \
+    template BasicExpr<T, P> make_sinc_fixed_expr(BasicExpr<T, P>, double, std::size_t, Padding); \
+    template BasicExpr<T, P> make_sinc_var_expr(BasicExpr<T, P>, ControlRef<T>, std::size_t, Padding);
+
+VDSP_INSTANTIATE_SINC(float, false)
+VDSP_INSTANTIATE_SINC(float, true)
+VDSP_INSTANTIATE_SINC(double, false)
+VDSP_INSTANTIATE_SINC(double, true)
+
+#undef VDSP_INSTANTIATE_SINC
+
+}  // namespace vdsp::interp::detail
 
 namespace vdsp::interp {
 

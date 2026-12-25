@@ -14,6 +14,7 @@
 namespace vdsp::detail {
 
 using namespace Halide;
+using Halide::Expr;
 
 inline Expr D(double v) {
     return Expr(v);
