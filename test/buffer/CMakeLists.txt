@@ -1,0 +1,8 @@
+add_executable(buffer_test buffer_test.cpp)
+target_link_libraries(buffer_test PRIVATE vdsp::vdsp)
+if(NOT MSVC)
+    target_compile_options(buffer_test PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME buffer_test COMMAND buffer_test)
+add_test(NAME buffer_gpu_test COMMAND buffer_test --gpu)
+set_tests_properties(buffer_gpu_test PROPERTIES SKIP_RETURN_CODE 77)

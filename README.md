@@ -2,11 +2,13 @@
 
 `vdsp` is a portable C++20 DSP library built on Halide. Operators run on CPU
 (`float` and `double`) and GPU (`float` on Metal, CUDA, and OpenCL), supporting
-both single sequences and packed variable-length batches.
+both single sequences (`vdsp::Buffer<T>`) and packed variable-length batches
+(`vdsp::PackedBuffer<T>`) through composable C++20 expression templates.
 
 Use AOT compilation for production packages and JIT compilation for development.
 Both modes expose the same C++20 API and the same CMake target, `vdsp::vdsp`.
-GPU builds always include CPU support.
+GPU builds always include CPU support. Public headers hide `<HalideBuffer.h>`
+completely behind `vdsp::Buffer<T>` and `vdsp::PackedBuffer<T>`.
 
 ## Build and Test
 
@@ -49,35 +51,38 @@ are skipped in CTest (`exit 77`).
 
 ## Usage and Documentation
 
-Include public headers from [`include/vdsp/`](include/vdsp/) and select the
-execution device with `vdsp::Backend` (`Backend::Cpu` by default). Callers own
-host-device transfers explicitly; see [`docs/`](docs/) for full specifications:
+Include `<vdsp/vdsp.hpp>` (or individual headers from [`include/vdsp/`](include/vdsp/)).
+Expressions infer the execution `vdsp::Backend` from input buffer residency on
+`.eval()`, `.eval_into(dst)`, `operator=`, `|=`, and compound arithmetic, or
+enforce a specific backend via `.eval(backend)` / `.eval_into(dst, backend)`.
+Callers own external host-device transfers explicitly; see [`docs/`](docs/) for
+full specifications:
 
 - [Documentation index](docs/README.md)
 - [Runtime, backend residency, and device transfers](docs/runtime.md)
-- [Variable-length batch packing and zero-copy views](docs/utils.md)
+- [Buffer and PackedBuffer storage, packing, and zero-copy views](docs/buffer.md)
+- [Expression-template pipelines and arithmetic](docs/expr.md)
 - [Operator contracts, accuracy limits, and benchmarks](docs/operators/)
 - [Runnable CPU, GPU, and batch examples](example/)
 - [Architecture, verification, and Git workflow](CONTRIBUTING.md)
 
 ```cpp
-#include <vdsp/backend.hpp>
-#include <HalideBuffer.h>
-#include <stdexcept>
+#include <vdsp/vdsp.hpp>
 
-Halide::Runtime::Buffer<float> x(48000);
-x.fill(0.1f);
+vdsp::Buffer<float> x(48000, 0.1f);
+vdsp::Buffer<float> cut(48000, 2000.0f);
 
-// For GPU execution, upload inputs explicitly and keep chained calls on device.
+// Lazy expression-template pipeline with explicit evaluation.
+auto y = ((x | vdsp::fir::lowpass(cut, 48000.0, 63, 256)
+             | vdsp::biquad::lowpass(cut, 48000.0, 0.707, 256)) + 0.25f * x).eval();
+
+// For GPU execution, upload inputs explicitly and evaluate with one terminal sync.
 const auto backend = vdsp::Backend::Cuda;
 if (vdsp::backend_enabled(backend)) {
-    if (x.copy_to_device(vdsp::device_interface(backend))) {
-        throw std::runtime_error("upload failed");
-    }
-    // Invoke vdsp operators with `backend`, then copy the final result back:
-    if (x.copy_to_host()) {
-        throw std::runtime_error("download failed");
-    }
+    x.copy_to_device(backend);
+    auto gpuOut = (x | vdsp::fir::lowpass(cut, 48000.0, 63, 256)
+                     | vdsp::biquad::lowpass(cut, 48000.0, 0.707, 256)).eval();
+    gpuOut.copy_to_host();
 }
 ```
 
@@ -97,7 +102,7 @@ cmake --build /tmp/vdsp-consumer
 
 Downstream projects locate the package with `find_package(vdsp CONFIG REQUIRED)`
 and link against `vdsp::vdsp`. Installed packages ship the shared library,
-public headers, Halide runtime headers and license, and CMake config files—no
-Halide or LLVM compiler dependency is required. The CMake package exports
-`vdsp_GPU_BACKENDS`, `vdsp_AOT_TARGETS`, `vdsp_CMAKE_TARGET`, and
-`vdsp_CUDA_CAPABILITY`.
+public headers, `HalideRuntime.h` and Halide's license, and CMake config
+files—no `<HalideBuffer.h>`, Halide compiler, or LLVM dependency is required.
+The CMake package exports `vdsp_GPU_BACKENDS`, `vdsp_AOT_TARGETS`,
+`vdsp_CMAKE_TARGET`, and `vdsp_CUDA_CAPABILITY`.

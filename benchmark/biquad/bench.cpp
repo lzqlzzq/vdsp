@@ -17,7 +17,6 @@ using benchmark::Clock;
 using benchmark::elapsedMs;
 using benchmark::toBuffer;
 
-// Time the serial recurrence with one geometric mean cutoff per chunk.
 double serialReference(const std::vector<double> &x, const std::vector<double> &cutOff, double sf,
                        double Q, size_t chunkSize) {
     const size_t n = x.size();
@@ -81,12 +80,11 @@ int main(int argc, char **argv) {
             }
             if (backend == vdsp::Backend::Cpu) throw std::runtime_error("no GPU backend built");
             auto a = Clock::now();
-            const auto *device = vdsp::device_interface(backend);
-            if (bxf.copy_to_device(device)) throw std::runtime_error("upload failed");
+            bxf.copy_to_device(backend);
             auto b = Clock::now();
-            auto first = vdsp::biquad(bxf, bcf, sf, Q, 1024, vdsp::LowPass, backend);
+            auto first = vdsp::biquad::lowpass(bxf, bcf, sf, Q, 1024).eval(backend);
             auto c = Clock::now();
-            if (first.copy_to_host()) throw std::runtime_error("download failed");
+            first.copy_to_host();
             std::printf("GPU f32, allocating, N=%zu L=1024: setup/upload %.2f ms, first call %.2f ms, "
                         "download %.2f ms\n",
                         n, elapsedMs(a, b), elapsedMs(b, c), elapsedMs(c, Clock::now()));
@@ -96,10 +94,10 @@ int main(int argc, char **argv) {
                     auto begin = Clock::now();
                     if (transfers) {
                         bxf.set_host_dirty();
-                        if (bxf.copy_to_device(device)) throw std::runtime_error("upload failed");
+                        bxf.copy_to_device(backend);
                     }
-                    auto y = vdsp::biquad(bxf, bcf, sf, Q, 1024, vdsp::LowPass, backend);
-                    if (transfers && y.copy_to_host()) throw std::runtime_error("download failed");
+                    auto y = vdsp::biquad::lowpass(bxf, bcf, sf, Q, 1024).eval(backend);
+                    if (transfers) y.copy_to_host();
                     times.push_back(elapsedMs(begin, Clock::now()));
                 }
                 std::sort(times.begin(), times.end());
@@ -109,11 +107,11 @@ int main(int argc, char **argv) {
             }
             return 0;
         }
-        // Cold calls include JIT compilation only in a JIT build.
+
         auto cold = Clock::now();
-        (void)vdsp::biquad<double>(bx, bc, sf, Q, 1024, vdsp::LowPass);
+        (void)vdsp::biquad::lowpass(bx, bc, sf, Q, 1024).eval();
         auto coldFloat = Clock::now();
-        (void)vdsp::biquad<float>(bxf, bcf, sf, Q, 1024, vdsp::LowPass);
+        (void)vdsp::biquad::lowpass(bxf, bcf, sf, Q, 1024).eval();
         std::printf("CPU first call: f64 %.2f ms, f32 %.2f ms\n", elapsedMs(cold, coldFloat),
                     elapsedMs(coldFloat, Clock::now()));
 
@@ -128,9 +126,9 @@ int main(int argc, char **argv) {
         for (size_t chunk : {size_t(64), size_t(128), size_t(256), size_t(512), size_t(1024),
                              size_t(2048), size_t(4096)}) {
             auto a = Clock::now();
-            auto yd = vdsp::biquad<double>(bx, bc, sf, Q, chunk, vdsp::LowPass);
+            auto yd = vdsp::biquad::lowpass(bx, bc, sf, Q, chunk).eval();
             auto b = Clock::now();
-            auto yf = vdsp::biquad<float>(bxf, bcf, sf, Q, chunk, vdsp::LowPass);
+            auto yf = vdsp::biquad::lowpass(bxf, bcf, sf, Q, chunk).eval();
             auto c = Clock::now();
             (void)yd;
             (void)yf;
@@ -138,10 +136,9 @@ int main(int argc, char **argv) {
             const double msf = elapsedMs(b, c);
             std::printf("%8zu %12.1f %12.1f %11.1fx\n", chunk, msd, msf, serialMs / msd);
         }
-        // In-place vs allocating entry points.  Restoring the input between
-        // repetitions is timed separately and excluded.
+
         std::printf("\nin-place vs allocating, f64, 60 s mono\n");
-        Halide::Runtime::Buffer<double> work(static_cast<int>(n));
+        vdsp::Buffer<double> work(n);
         auto restore = [&]() {
             std::copy(x.begin(), x.end(), work.data());
             work.set_host_dirty();
@@ -150,35 +147,31 @@ int main(int argc, char **argv) {
             const int reps = 30;
             auto measure = [&](auto &&fn) {
                 auto a = Clock::now();
-                for (int r = 0; r < reps; ++r) {
-                    fn();
-                }
+                for (int r = 0; r < reps; ++r) fn();
                 auto b = Clock::now();
                 return elapsedMs(a, b) / reps;
             };
             restore();
-            auto check = vdsp::biquad<double>(work, bc, sf, Q, chunk, vdsp::LowPass);
+            auto check = vdsp::biquad::lowpass(work, bc, sf, Q, chunk).eval();
             const double allocMs = measure([&] {
-                auto y = vdsp::biquad<double>(work, bc, sf, Q, chunk, vdsp::LowPass);
+                auto y = vdsp::biquad::lowpass(work, bc, sf, Q, chunk).eval();
                 (void)y;
             });
-            vdsp::biquad_<double>(work, bc, sf, Q, chunk, vdsp::LowPass);
+            work |= vdsp::biquad::lowpass(bc, sf, Q, chunk);
             double maxDiff = 0.0;
             for (size_t i = 0; i < n; ++i) {
-                maxDiff =
-                    std::max(maxDiff, std::fabs(work(static_cast<int>(i)) - check(static_cast<int>(i))));
+                maxDiff = std::max(maxDiff, std::fabs(work[i] - check[i]));
             }
             const double copyOnlyMs = measure([&] { restore(); });
             const double withCopyMs = measure([&] {
                 restore();
-                vdsp::biquad_<double>(work, bc, sf, Q, chunk, vdsp::LowPass);
+                work |= vdsp::biquad::lowpass(bc, sf, Q, chunk);
             });
             std::printf("L=%4zu  allocating %6.2f ms   in-place %6.2f ms (copy %.2f ms excluded, "
                         "max diff %.2g)\n",
                         chunk, allocMs, withCopyMs - copyOnlyMs, copyOnlyMs, maxDiff);
         }
 
-        // varlen: 256 sequences of 4 s each (state resets at every sequence start).
         const size_t seqLen = static_cast<size_t>(sf) * 4;
         const int numSeq = 256;
         std::vector<size_t> indices(static_cast<size_t>(numSeq));
@@ -191,14 +184,15 @@ int main(int argc, char **argv) {
                 vc[at] = cutOff[i % n];
             }
         }
-        auto bvx = toBuffer(vx), bvc = toBuffer(vc);
-        (void)vdsp::biquad_varlen<double>(bvx, bvc, sf, Q, indices, 512, vdsp::LowPass);
+        vdsp::PackedBuffer<double> bvx(toBuffer(vx), indices);
+        auto bvc = toBuffer(vc);
+        (void)(bvx | vdsp::biquad::lowpass(bvc, sf, Q, 512)).eval();
         std::printf("\nvarlen %d x %.0f s (%.0f s total), f64\n", numSeq,
                     static_cast<double>(seqLen) / sf, static_cast<double>(vx.size()) / sf);
         std::printf("%8s %12s %16s\n", "chunk", "f64 [ms]", "x realtime");
         for (size_t chunk : {size_t(128), size_t(256), size_t(512), size_t(1024)}) {
             auto a = Clock::now();
-            auto y = vdsp::biquad_varlen<double>(bvx, bvc, sf, Q, indices, chunk, vdsp::LowPass);
+            auto y = (bvx | vdsp::biquad::lowpass(bvc, sf, Q, chunk)).eval();
             auto b = Clock::now();
             (void)y;
             const double ms = elapsedMs(a, b);

@@ -28,14 +28,20 @@ public:
 };
 
 template<typename T, typename... Args>
-void invoke(const char *op, Backend backend, Halide::Runtime::Buffer<T> &out,
-            const Halide::Callable &fn, Args &&...args) {
+void enqueue(const char *op, Backend backend, Halide::Runtime::Buffer<T> &out,
+             const Halide::Callable &fn, Args &&...args) {
     try {
         const int status = fn(std::forward<Args>(args)..., out.raw_buffer());
         if (status) fail(op, backend, "JIT execution", std::to_string(status));
-        finish(op, backend, out.raw_buffer());
     } catch (const Halide::Error &error) {
         fail(op, backend, "JIT execution", error.what());
     }
+}
+
+template<typename T, typename... Args>
+void invoke(const char *op, Backend backend, Halide::Runtime::Buffer<T> &out,
+            const Halide::Callable &fn, Args &&...args) {
+    enqueue(op, backend, out, fn, std::forward<Args>(args)...);
+    finish(op, backend, out.raw_buffer());
 }
 }  // namespace vdsp::runtime

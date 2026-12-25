@@ -1,310 +1,182 @@
 #pragma once
 
-#include "vdsp/backend.hpp"
+#include "vdsp/expr.hpp"
 
-#include <concepts>
 #include <cstddef>
-#include <vector>
-#include <HalideBuffer.h>
+#include <cstdint>
+#include <type_traits>
+#include <utility>
 
 namespace vdsp::fir {
 
-template<typename T>
-concept Sample = std::same_as<T, float> || std::same_as<T, double>;
+using vdsp::Sample;
 
 enum class Window { Kaiser, Hann, Hamming, Blackman };
 
+// All Boundary modes preserve sequence length (same-mode N -> N, preserves_length = true):
 // Causal: zero-state causal filter (delay = 0, x[m] = 0 for m < 0).
 // ZeroPad / ClampPad / ReflectPad / CircularPad: centered linear-phase filter
-// (delay = (taps - 1) / 2) with the selected two-sided sequence extension.
+// (delay = floor((taps - 1) / 2)) with per-sequence two-sided boundary extension.
 enum class Boundary { Causal, ZeroPad, ClampPad, ReflectPad, CircularPad };
 
-// Blockwise time-varying windowed-sinc 1D FIR filters.
-// x and cutoff buffer(s): nonempty, contiguous, zero-based 1D buffers of equal
-// length in [1, INT32_MAX]. Cutoffs are host-resident finite positive Hz values
-// (0 < lowCutOff(n) < highCutOff(n) for bandpass/bandstop). sf: finite Hz > 0 with sf * 0.5 > 0.
-// taps: [3, 16384] (odd required for highpass and bandstop).
-// chunkSize: [1, INT32_MAX]. Kaiser uses beta = clamp(0.15 * taps - 0.5, 3, 14.5).
-// CPU x must have a current host copy; GPU x must reside on backend (float only).
-// Outputs keep x.length() and stay on backend without implicit transfers.
-// In-place (_) writes x's original allocation (cutoffs may overlap x).
-template<Sample T>
-Halide::Runtime::Buffer<T> lowpass(
-    const Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &cutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    Window window = Window::Kaiser,
-    Boundary boundary = Boundary::Causal,
-    Backend backend = Backend::Cpu);
+namespace detail {
 
-template<Sample T>
-Halide::Runtime::Buffer<T> &lowpass_(
-    Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &cutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    Window window = Window::Kaiser,
-    Boundary boundary = Boundary::Causal,
-    Backend backend = Backend::Cpu);
+struct EmptyControl {};
 
-template<Sample T>
-Halide::Runtime::Buffer<T> highpass(
-    const Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &cutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    Window window = Window::Kaiser,
-    Boundary boundary = Boundary::Causal,
-    Backend backend = Backend::Cpu);
+template<typename InExpr, typename C1Cap, typename C2Cap, Sample T, bool Packed>
+struct FirExpr : vdsp::ExprBase<FirExpr<InExpr, C1Cap, C2Cap, T, Packed>, T, Packed> {
+    InExpr input;
+    C1Cap lowCutOff;
+    C2Cap highCutOff;
+    double sf;
+    std::size_t taps;
+    std::size_t chunkSize;
+    std::uint8_t response;
+    Window window;
+    Boundary boundary;
 
-template<Sample T>
-Halide::Runtime::Buffer<T> &highpass_(
-    Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &cutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    Window window = Window::Kaiser,
-    Boundary boundary = Boundary::Causal,
-    Backend backend = Backend::Cpu);
+    FirExpr(InExpr in, C1Cap low, C2Cap high, double sampleRate, std::size_t numTaps,
+            std::size_t chunk, std::uint8_t resp, Window win, Boundary bnd)
+        : input(std::move(in)),
+          lowCutOff(std::move(low)),
+          highCutOff(std::move(high)),
+          sf(sampleRate),
+          taps(numTaps),
+          chunkSize(chunk),
+          response(resp),
+          window(win),
+          boundary(bnd) {}
 
-template<Sample T>
-Halide::Runtime::Buffer<T> bandpass(
-    const Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &lowCutOff,
-    const Halide::Runtime::Buffer<T> &highCutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    Window window = Window::Kaiser,
-    Boundary boundary = Boundary::Causal,
-    Backend backend = Backend::Cpu);
+    std::int32_t lower(vdsp::detail::FlatGraph &graph) const {
+        if (const auto existing = graph.find_expr(this->id()); existing >= 0) return existing;
+        const auto inIdx = input.lower(graph);
+        vdsp::detail::FlatNode node;
+        node.exprId = this->id();
+        node.kind = vdsp::detail::OpKind::Fir;
+        node.in0 = inIdx;
+        node.ctrl0 = vdsp::detail::control_storage(lowCutOff);
+        node.ctrl0Indices = vdsp::detail::control_indices(lowCutOff);
+        if constexpr (!std::same_as<C2Cap, EmptyControl>) {
+            node.ctrl1 = vdsp::detail::control_storage(highCutOff);
+            node.ctrl1Indices = vdsp::detail::control_indices(highCutOff);
+        }
+        node.p0 = sf;
+        node.s0 = taps;
+        node.s1 = chunkSize;
+        node.e0 = response;
+        node.e1 = static_cast<std::uint8_t>(window);
+        node.e2 = static_cast<std::uint8_t>(boundary);
+        node.packed = Packed;
+        return graph.add_node(node);
+    }
+};
 
-template<Sample T>
-Halide::Runtime::Buffer<T> &bandpass_(
-    Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &lowCutOff,
-    const Halide::Runtime::Buffer<T> &highCutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    Window window = Window::Kaiser,
-    Boundary boundary = Boundary::Causal,
-    Backend backend = Backend::Cpu);
+template<typename C1Cap, typename C2Cap>
+struct FirStage : vdsp::detail::StageTag {
+    static constexpr bool preserves_length = true;
+    using control1_type = typename C1Cap::value_object;
 
-template<Sample T>
-Halide::Runtime::Buffer<T> bandstop(
-    const Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &lowCutOff,
-    const Halide::Runtime::Buffer<T> &highCutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    Window window = Window::Kaiser,
-    Boundary boundary = Boundary::Causal,
-    Backend backend = Backend::Cpu);
+    C1Cap lowCutOff;
+    C2Cap highCutOff;
+    double sf;
+    std::size_t taps;
+    std::size_t chunkSize;
+    std::uint8_t response;
+    Window window;
+    Boundary boundary;
 
-template<Sample T>
-Halide::Runtime::Buffer<T> &bandstop_(
-    Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &lowCutOff,
-    const Halide::Runtime::Buffer<T> &highCutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    Window window = Window::Kaiser,
-    Boundary boundary = Boundary::Causal,
-    Backend backend = Backend::Cpu);
+    template<SignalInput In>
+        requires CompatibleControl<In, control1_type> &&
+                 (std::same_as<C2Cap, EmptyControl> ||
+                  CompatibleControl<In, typename C2Cap::value_object>)
+    auto operator()(In &&in) const {
+        auto sig = vdsp::detail::capture_signal(std::forward<In>(in));
+        return FirExpr<decltype(sig), C1Cap, C2Cap, signal_sample_t<In>, signal_is_packed_v<In>>(
+            std::move(sig), lowCutOff, highCutOff, sf, taps, chunkSize, response, window, boundary);
+    }
+};
 
-// Packed varlen entry points. Global chunk grid floor(n / chunkSize) splits at
-// internal sequence starts into pieces with independent geometric-mean cutoffs;
-// boundary extension isolates each sequence [indices[b], end_b).
-template<Sample T>
-Halide::Runtime::Buffer<T> lowpass_varlen(
-    const Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &cutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    Window window,
-    Boundary boundary,
-    const std::vector<std::size_t> &indices,
-    Backend backend = Backend::Cpu);
+template<ControlInput C>
+auto make_single_stage(C &&cutOff, double sf, std::size_t taps, std::size_t chunkSize,
+                       std::uint8_t response, Window window, Boundary boundary) {
+    auto cap = vdsp::detail::capture_object(std::forward<C>(cutOff));
+    return FirStage<decltype(cap), EmptyControl>{
+        {}, std::move(cap), EmptyControl{}, sf, taps, chunkSize, response, window, boundary};
+}
 
-template<Sample T>
-Halide::Runtime::Buffer<T> lowpass_varlen(
-    const Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &cutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    const std::vector<std::size_t> &indices,
-    Backend backend = Backend::Cpu);
+template<ControlInput C1, ControlInput C2>
+auto make_band_stage(C1 &&lowCutOff, C2 &&highCutOff, double sf, std::size_t taps,
+                     std::size_t chunkSize, std::uint8_t response, Window window, Boundary boundary) {
+    auto c1 = vdsp::detail::capture_object(std::forward<C1>(lowCutOff));
+    auto c2 = vdsp::detail::capture_object(std::forward<C2>(highCutOff));
+    return FirStage<decltype(c1), decltype(c2)>{
+        {}, std::move(c1), std::move(c2), sf, taps, chunkSize, response, window, boundary};
+}
 
-template<Sample T>
-Halide::Runtime::Buffer<T> &lowpass_varlen_(
-    Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &cutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    Window window,
-    Boundary boundary,
-    const std::vector<std::size_t> &indices,
-    Backend backend = Backend::Cpu);
+}  // namespace detail
 
-template<Sample T>
-Halide::Runtime::Buffer<T> &lowpass_varlen_(
-    Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &cutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    const std::vector<std::size_t> &indices,
-    Backend backend = Backend::Cpu);
+// Pipe stage closures (preserves_length = true)
+template<ControlInput C>
+auto lowpass(C &&cutOff, double sf, std::size_t taps, std::size_t chunkSize,
+             Window window = Window::Kaiser, Boundary boundary = Boundary::Causal) {
+    return detail::make_single_stage(std::forward<C>(cutOff), sf, taps, chunkSize, 0, window, boundary);
+}
 
-template<Sample T>
-Halide::Runtime::Buffer<T> highpass_varlen(
-    const Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &cutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    Window window,
-    Boundary boundary,
-    const std::vector<std::size_t> &indices,
-    Backend backend = Backend::Cpu);
+template<ControlInput C>
+auto highpass(C &&cutOff, double sf, std::size_t taps, std::size_t chunkSize,
+              Window window = Window::Kaiser, Boundary boundary = Boundary::Causal) {
+    return detail::make_single_stage(std::forward<C>(cutOff), sf, taps, chunkSize, 1, window, boundary);
+}
 
-template<Sample T>
-Halide::Runtime::Buffer<T> highpass_varlen(
-    const Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &cutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    const std::vector<std::size_t> &indices,
-    Backend backend = Backend::Cpu);
+template<ControlInput C1, ControlInput C2>
+    requires std::same_as<control_sample_t<C1>, control_sample_t<C2>>
+auto bandpass(C1 &&lowCutOff, C2 &&highCutOff, double sf,
+              std::size_t taps, std::size_t chunkSize,
+              Window window = Window::Kaiser, Boundary boundary = Boundary::Causal) {
+    return detail::make_band_stage(std::forward<C1>(lowCutOff), std::forward<C2>(highCutOff),
+                                   sf, taps, chunkSize, 2, window, boundary);
+}
 
-template<Sample T>
-Halide::Runtime::Buffer<T> &highpass_varlen_(
-    Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &cutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    Window window,
-    Boundary boundary,
-    const std::vector<std::size_t> &indices,
-    Backend backend = Backend::Cpu);
+template<ControlInput C1, ControlInput C2>
+    requires std::same_as<control_sample_t<C1>, control_sample_t<C2>>
+auto bandstop(C1 &&lowCutOff, C2 &&highCutOff, double sf,
+              std::size_t taps, std::size_t chunkSize,
+              Window window = Window::Kaiser, Boundary boundary = Boundary::Causal) {
+    return detail::make_band_stage(std::forward<C1>(lowCutOff), std::forward<C2>(highCutOff),
+                                   sf, taps, chunkSize, 3, window, boundary);
+}
 
-template<Sample T>
-Halide::Runtime::Buffer<T> &highpass_varlen_(
-    Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &cutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    const std::vector<std::size_t> &indices,
-    Backend backend = Backend::Cpu);
+// Direct functional builders
+template<SignalInput In, ControlInput C>
+    requires CompatibleControl<In, C>
+auto lowpass(In &&x, C &&cutOff, double sf, std::size_t taps, std::size_t chunkSize,
+             Window window = Window::Kaiser, Boundary boundary = Boundary::Causal) {
+    return lowpass(std::forward<C>(cutOff), sf, taps, chunkSize, window, boundary)(std::forward<In>(x));
+}
 
-template<Sample T>
-Halide::Runtime::Buffer<T> bandpass_varlen(
-    const Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &lowCutOff,
-    const Halide::Runtime::Buffer<T> &highCutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    Window window,
-    Boundary boundary,
-    const std::vector<std::size_t> &indices,
-    Backend backend = Backend::Cpu);
+template<SignalInput In, ControlInput C>
+    requires CompatibleControl<In, C>
+auto highpass(In &&x, C &&cutOff, double sf, std::size_t taps, std::size_t chunkSize,
+              Window window = Window::Kaiser, Boundary boundary = Boundary::Causal) {
+    return highpass(std::forward<C>(cutOff), sf, taps, chunkSize, window, boundary)(std::forward<In>(x));
+}
 
-template<Sample T>
-Halide::Runtime::Buffer<T> bandpass_varlen(
-    const Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &lowCutOff,
-    const Halide::Runtime::Buffer<T> &highCutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    const std::vector<std::size_t> &indices,
-    Backend backend = Backend::Cpu);
+template<SignalInput In, ControlInput C1, ControlInput C2>
+    requires CompatibleControl<In, C1> && CompatibleControl<In, C2>
+auto bandpass(In &&x, C1 &&lowCutOff, C2 &&highCutOff, double sf,
+              std::size_t taps, std::size_t chunkSize,
+              Window window = Window::Kaiser, Boundary boundary = Boundary::Causal) {
+    return bandpass(std::forward<C1>(lowCutOff), std::forward<C2>(highCutOff),
+                    sf, taps, chunkSize, window, boundary)(std::forward<In>(x));
+}
 
-template<Sample T>
-Halide::Runtime::Buffer<T> &bandpass_varlen_(
-    Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &lowCutOff,
-    const Halide::Runtime::Buffer<T> &highCutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    Window window,
-    Boundary boundary,
-    const std::vector<std::size_t> &indices,
-    Backend backend = Backend::Cpu);
-
-template<Sample T>
-Halide::Runtime::Buffer<T> &bandpass_varlen_(
-    Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &lowCutOff,
-    const Halide::Runtime::Buffer<T> &highCutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    const std::vector<std::size_t> &indices,
-    Backend backend = Backend::Cpu);
-
-template<Sample T>
-Halide::Runtime::Buffer<T> bandstop_varlen(
-    const Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &lowCutOff,
-    const Halide::Runtime::Buffer<T> &highCutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    Window window,
-    Boundary boundary,
-    const std::vector<std::size_t> &indices,
-    Backend backend = Backend::Cpu);
-
-template<Sample T>
-Halide::Runtime::Buffer<T> bandstop_varlen(
-    const Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &lowCutOff,
-    const Halide::Runtime::Buffer<T> &highCutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    const std::vector<std::size_t> &indices,
-    Backend backend = Backend::Cpu);
-
-template<Sample T>
-Halide::Runtime::Buffer<T> &bandstop_varlen_(
-    Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &lowCutOff,
-    const Halide::Runtime::Buffer<T> &highCutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    Window window,
-    Boundary boundary,
-    const std::vector<std::size_t> &indices,
-    Backend backend = Backend::Cpu);
-
-template<Sample T>
-Halide::Runtime::Buffer<T> &bandstop_varlen_(
-    Halide::Runtime::Buffer<T> &x,
-    const Halide::Runtime::Buffer<T> &lowCutOff,
-    const Halide::Runtime::Buffer<T> &highCutOff,
-    double sf,
-    std::size_t taps,
-    std::size_t chunkSize,
-    const std::vector<std::size_t> &indices,
-    Backend backend = Backend::Cpu);
+template<SignalInput In, ControlInput C1, ControlInput C2>
+    requires CompatibleControl<In, C1> && CompatibleControl<In, C2>
+auto bandstop(In &&x, C1 &&lowCutOff, C2 &&highCutOff, double sf,
+              std::size_t taps, std::size_t chunkSize,
+              Window window = Window::Kaiser, Boundary boundary = Boundary::Causal) {
+    return bandstop(std::forward<C1>(lowCutOff), std::forward<C2>(highCutOff),
+                    sf, taps, chunkSize, window, boundary)(std::forward<In>(x));
+}
 
 }  // namespace vdsp::fir

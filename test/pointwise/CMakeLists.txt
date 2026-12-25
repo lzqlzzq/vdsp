@@ -1,0 +1,8 @@
+add_executable(pointwise_test pointwise_test.cpp)
+target_link_libraries(pointwise_test PRIVATE vdsp::vdsp)
+if(NOT MSVC)
+    target_compile_options(pointwise_test PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME pointwise_test COMMAND pointwise_test)
+add_test(NAME pointwise_gpu_test COMMAND pointwise_test --gpu)
+set_tests_properties(pointwise_gpu_test PROPERTIES SKIP_RETURN_CODE 77)

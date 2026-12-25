@@ -192,7 +192,7 @@ PipelineGraph buildAlgorithm(const Target &target, const auto &in) {
         const Expr sw = sin(w0);
         const Expr alpha = sw / (D(2.0) * Q);
         const Expr a0 = D(1.0) + alpha;
-        const Expr lowpass = biquadType == static_cast<int32_t>(LowPass);
+        const Expr lowpass = biquadType == static_cast<int32_t>(vdsp::biquad::Type::LowPass);
         const Expr cb0 = select(lowpass, (D(1.0) - cw) / D(2.0) / a0,
                                 (D(1.0) + cw) / D(2.0) / a0);
         const Expr cb1 = select(lowpass, (D(1.0) - cw) / a0, -(D(1.0) + cw) / a0);

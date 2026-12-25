@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -31,7 +32,7 @@ static std::int32_t require_1d_buffer(const char *op, const char *name,
     return require_1d_buffer(op, name, *buf.raw_buffer(), halide_type_of<T>());
 }
 
-static inline void require_indices(const char *op, const std::vector<std::size_t> &indices,
+static inline void require_indices(const char *op, std::span<const std::size_t> indices,
                                    std::int32_t length) {
     if (indices.empty()) invalid(op, "indices must not be empty");
     if (indices.front() != 0) invalid(op, "indices.front() must be 0");
@@ -40,6 +41,11 @@ static inline void require_indices(const char *op, const std::vector<std::size_t
     for (std::size_t i = 1; i < indices.size(); ++i) {
         if (indices[i] <= indices[i - 1]) invalid(op, "indices must be strictly increasing");
     }
+}
+
+static inline void require_indices(const char *op, const std::vector<std::size_t> &indices,
+                                   std::int32_t length) {
+    require_indices(op, std::span<const std::size_t>(indices), length);
 }
 
 }  // namespace vdsp::detail

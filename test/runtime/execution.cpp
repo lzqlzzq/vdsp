@@ -75,15 +75,15 @@ int main() {
                              message.find("2 dimensions") != std::string::npos;
                 }
                 if (!caught) ++failures;
-                auto out = vdsp::biquad(x, cut, 48000, 0.707, 4, vdsp::LowPass);
-                if (out.dim(0).extent() != 8) ++failures;
+                vdsp::Buffer<float> bx(8, 0.1f), bcut(8, 1000.0f);
+                auto out = vdsp::biquad::lowpass(bx, bcut, 48000, 0.707, 4).eval();
+                if (out.size() != 8) ++failures;
             } catch (...) { ++failures; }
         });
     }
     for (auto &thread : threads) thread.join();
 #if VDSP_USE_JIT
     if (compilations != 1) ++failures;
-    // Same key in separate operators must not share compiled code.
     vdsp::runtime::JitCache<int> first, second;
     for (int value : {1, 2}) {
         auto fn = (value == 1 ? first : second).get("cache_test", vdsp::Backend::Cpu, 0,

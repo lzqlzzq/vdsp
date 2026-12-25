@@ -1,6 +1,6 @@
 # ADR 0001 — Operator namespaces
 
-Status: Accepted
+Status: Implemented (operator namespace isolation is implemented; `_varlen` / `_` suffixes, `pack_varlen`/`unpack_varlen`, and `sinc_interp` were superseded by `PackedBuffer<T>`, `vdsp::interp::sinc`, and [ADR 0002](0002-expression-template-pipeline-graphs.md) expression templates)
 
 ## Context
 

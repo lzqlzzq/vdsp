@@ -26,13 +26,20 @@ struct ErrorContext {
 };
 
 #if !VDSP_USE_JIT
+// Enqueue one AOT kernel without synchronizing the device stream.
+template<typename T, typename Kernel, typename... Args>
+void enqueue(const char *op, Backend backend, Halide::Runtime::Buffer<T> &out,
+             Kernel kernel, Args &&...args) {
+    ErrorContext error;
+    const int status = kernel(&error, std::forward<Args>(args)..., out.raw_buffer());
+    if (status) fail(op, backend, "AOT execution", std::to_string(status) + ": " + error.message);
+}
+
 // One output, appended to the typed generated signature; inputs stay owned by the caller.
 template<typename T, typename Kernel, typename... Args>
 void invoke(const char *op, Backend backend, Halide::Runtime::Buffer<T> &out,
             Kernel kernel, Args &&...args) {
-    ErrorContext error;
-    const int status = kernel(&error, std::forward<Args>(args)..., out.raw_buffer());
-    if (status) fail(op, backend, "AOT execution", std::to_string(status) + ": " + error.message);
+    enqueue(op, backend, out, kernel, std::forward<Args>(args)...);
     finish(op, backend, out.raw_buffer());
 }
 #endif

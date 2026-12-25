@@ -8,9 +8,9 @@ checklists, verification evidence, and Git/PR conventions.
 Also consult:
 
 - [README.md](README.md) — build presets, CMake options, usage, and installation
-- [docs/README.md](docs/README.md) — shared [runtime](docs/runtime.md) and
-  [utility](docs/utils.md) contracts plus per-operator specifications under
-  [docs/operators/](docs/operators/)
+- [docs/README.md](docs/README.md) — shared [runtime](docs/runtime.md),
+  [buffer](docs/buffer.md), and [expression](docs/expr.md) contracts plus
+  per-operator specifications under [docs/operators/](docs/operators/)
 - [.agents/skills/vdsp-operator-workflow/SKILL.md](.agents/skills/vdsp-operator-workflow/SKILL.md)
   — multi-agent operator design, Roofline optimization, and verification workflow
 
