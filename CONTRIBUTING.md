@@ -3,7 +3,8 @@
 `vdsp` is a portable C++20 DSP library built on Halide. Before making changes,
 review the [build and installation guide](README.md), the
 [documentation index](docs/README.md) ([runtime](docs/runtime.md),
-[shared utilities](docs/utils.md), and [operator contracts](docs/operators/)),
+[buffers and batches](docs/buffer.md), [expression graphs](docs/expr.md), and
+[operator contracts](docs/operators/)),
 and the [autonomous agent guidelines](AGENTS.md).
 
 Write all code, comments, documentation, diagrams, commit messages, and pull
@@ -26,8 +27,10 @@ sentences, one action per procedural step, and consistent terminology.
   residency on entry and document algorithm-internal metadata transfers,
   synchronization, completion, and allocation lifetime.
 - Keep backend selection, JIT cache locking, error handling, and device
-  synchronization in [src/runtime/](src/runtime/). Keep shared non-kernel buffer
-  utilities in [src/utils/](src/utils/). Keep parameter validation, host
+  synchronization in [src/runtime/](src/runtime/). Keep buffer storage in
+  [src/buffer/](src/buffer/), expression graph compilation and execution in
+  [src/expr/](src/expr/), and shared internal validation and divider helpers in
+  [src/utils/](src/utils/). Keep parameter validation, host
   preparation, output ownership, kernel binding, algorithms, schedules, and
   Generators in `src/<operator>/`. Add shared abstractions only when an actual
   caller requires them.

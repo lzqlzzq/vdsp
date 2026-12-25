@@ -1,12 +1,13 @@
 #pragma once
 
-#include <HalideBuffer.h>
+#include "vdsp/buffer.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <functional>
 #include <random>
+#include <span>
 #include <vector>
 
 namespace example {
@@ -28,30 +29,25 @@ inline std::vector<double> toDouble(const std::vector<float> &x) {
     return std::vector<double>(x.begin(), x.end());
 }
 
-// Log sweep cutoff automation curve.
 inline std::vector<float> makeCutoffF(int n, double f0, double f1) {
     std::vector<float> cutoff(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
         const double t = static_cast<double>(i) / static_cast<double>(std::max(1, n - 1));
-        cutoff[static_cast<size_t>(i)] =
-            static_cast<float>(f0 * std::pow(f1 / f0, t));
+        cutoff[static_cast<size_t>(i)] = static_cast<float>(f0 * std::pow(f1 / f0, t));
     }
     return cutoff;
 }
 
-template<typename T>
-Halide::Runtime::Buffer<T> toBuffer(const std::vector<T> &v) {
-    Halide::Runtime::Buffer<T> buffer(static_cast<int>(v.size()));
-    std::copy(v.begin(), v.end(), buffer.data());
-    if (!v.empty()) buffer.set_host_dirty();
-    return buffer;
+template<vdsp::BufferElement T>
+vdsp::Buffer<T> toBuffer(const std::vector<T> &v) {
+    return vdsp::Buffer<T>(std::span<const T>(v));
 }
 
-template<typename T>
-std::vector<double> toVectorD(const Halide::Runtime::Buffer<T> &b) {
-    std::vector<double> v(static_cast<size_t>(b.dim(0).extent()));
+template<vdsp::BufferElement T>
+std::vector<double> toVectorD(const vdsp::Buffer<T> &b) {
+    std::vector<double> v(b.size());
     for (size_t i = 0; i < v.size(); ++i) {
-        v[i] = static_cast<double>(b(static_cast<int>(i)));
+        v[i] = static_cast<double>(b[i]);
     }
     return v;
 }

@@ -3,24 +3,26 @@
 This directory documents the public contracts and shared internal architecture
 of `vdsp`.
 
-## Shared Runtime and Utilities
+## Shared Runtime, Buffers, and Expressions
 
 - [Runtime and backends](runtime.md) — `<vdsp/backend.hpp>`, host and GPU buffer
-  residency, explicit transfers, synchronization, AOT multi-target dispatch, JIT
-  caching, thread-safe error contexts, and internal `src/runtime/` helpers.
-- [Shared utilities](utils.md) — `<vdsp/varlen.hpp>` variable-length batch
-  packing and unpacking (`pack_varlen`, `unpack_varlen`), sequence-start
-  `indices` conventions, zero-copy rvalue views, alignment, aliasing, and
-  allocation lifetime (`src/utils/`).
+  residency, explicit transfers, single terminal synchronization, AOT
+  multi-target dispatch, JIT caching, thread-safe error contexts, and internal
+  `src/runtime/` helpers.
+- [Buffers and packed batches](buffer.md) — `<vdsp/buffer.hpp>`, `vdsp::Buffer<T>`
+  and `vdsp::PackedBuffer<T>`, copy-first vs zero-copy rvalue/inplace semantics,
+  sequence-start `indices` conventions, `unpack(inplace)`, and allocation
+  lifetime (`src/buffer/`).
+- [Expression-template pipelines](expr.md) — `<vdsp/expr.hpp>`, stack-allocated
+  CRTP expressions, pipe chaining (`|`, `|=`), 1D elementwise arithmetic, DAG
+  deduplication, affine linear-combination folding, and alias-safe evaluation
+  (`src/expr/`, `src/pointwise/`).
 
 ## Operator Contracts
 
-- [Blockwise time-varying FIR filters](operators/fir.md)
-
-- [Operator contracts](operators/) — per-operator specifications
-  (`docs/operators/<operator>.md`) defining supported types, mathematical
-  equations, boundary and padding modes, residency rules, accuracy thresholds,
-  and benchmark protocols.
+- [Blockwise time-varying FIR filters](operators/fir.md) (`vdsp::fir`)
+- [Blockwise RBJ biquad filters](operators/biquad.md) (`vdsp::biquad`)
+- [Kaiser-windowed sinc interpolation](operators/interp.md) (`vdsp::interp`)
 
 ## Architecture Decisions
 

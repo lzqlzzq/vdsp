@@ -1,0 +1,8 @@
+add_executable(expr_test expr_test.cpp)
+target_link_libraries(expr_test PRIVATE vdsp::vdsp Threads::Threads)
+if(NOT MSVC)
+    target_compile_options(expr_test PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME expr_test COMMAND expr_test)
+add_test(NAME expr_gpu_test COMMAND expr_test --gpu)
+set_tests_properties(expr_gpu_test PROPERTIES SKIP_RETURN_CODE 77)

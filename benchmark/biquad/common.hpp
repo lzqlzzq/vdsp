@@ -1,20 +1,17 @@
 #pragma once
 
-#include <HalideBuffer.h>
-#include <algorithm>
+#include "vdsp/buffer.hpp"
 #include <chrono>
+#include <span>
 #include <vector>
 
 namespace benchmark {
 
 using Clock = std::chrono::steady_clock;
 
-template<typename T>
-Halide::Runtime::Buffer<T> toBuffer(const std::vector<T> &v) {
-    Halide::Runtime::Buffer<T> buffer(static_cast<int>(v.size()));
-    std::copy(v.begin(), v.end(), buffer.data());
-    if (!v.empty()) buffer.set_host_dirty();
-    return buffer;
+template<vdsp::BufferElement T>
+vdsp::Buffer<T> toBuffer(const std::vector<T> &v) {
+    return vdsp::Buffer<T>(std::span<const T>(v));
 }
 
 inline double elapsedMs(Clock::time_point begin, Clock::time_point end) {

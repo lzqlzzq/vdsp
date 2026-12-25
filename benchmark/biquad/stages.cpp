@@ -6,6 +6,8 @@
 #include "biquad/parameters.hpp"
 #include "utils/divider.hpp"
 
+#include <HalideBuffer.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -17,10 +19,17 @@ namespace {
 
 using benchmark::Clock;
 using benchmark::elapsedMs;
-using benchmark::toBuffer;
 
 constexpr double kSf = 48000.0;
 constexpr size_t kNumSamples = static_cast<size_t>(kSf) * 60;  // 60 s mono
+
+template<typename T>
+Halide::Runtime::Buffer<T> toHalideBuffer(const std::vector<T> &v) {
+    Halide::Runtime::Buffer<T> buffer(static_cast<int>(v.size()));
+    std::copy(v.begin(), v.end(), buffer.data());
+    if (!v.empty()) buffer.set_host_dirty();
+    return buffer;
+}
 
 struct StageTimes {
     double coefficientDesign = 0.0;
@@ -41,7 +50,8 @@ int main() {
         x[i] = dist(rng);
         cut[i] = 20.0 * std::pow(2000.0 / 20.0, static_cast<double>(i) / (kNumSamples - 1));
     }
-    auto bx = toBuffer(x), bc = toBuffer(cut);
+    auto bx = toHalideBuffer(x), bc = toHalideBuffer(cut);
+    auto vx = benchmark::toBuffer(x), vc = benchmark::toBuffer(cut);
 
     auto graph = vdsp::detail::buildPipelineGraph<double, false>();
     const std::vector<Halide::Argument> &args = graph.args;
@@ -76,14 +86,12 @@ int main() {
         auto call = [&]() {
             const int status = variant(bx, bc, start, len, reset, kSf, 1.0 / std::sqrt(2.0),
                                        chunkSize, divider.magic, divider.shift, numChunks,
-                                       static_cast<int32_t>(vdsp::LowPass), out);
+                                       static_cast<int32_t>(vdsp::biquad::Type::LowPass), out);
             if (status != 0) throw std::runtime_error("biquad stage execution failed");
         };
-        call();  // warm up
+        call();
         const auto a = Clock::now();
-        for (int r = 0; r < reps; ++r) {
-            call();
-        }
+        for (int r = 0; r < reps; ++r) call();
         const auto b = Clock::now();
         return elapsedMs(a, b) / reps;
     };
@@ -111,14 +119,10 @@ int main() {
         Halide::Runtime::Buffer<double> ycOut(chunkSize, numChunks);
         Halide::Runtime::Buffer<double> nOut(N);
 
-        const double tMeanLog =
-            timeVariant(vMeanLog, cOut, chunkSize, numChunks, start, len);
-        const double tCoef =
-            timeVariant(vCoef, cOut, chunkSize, numChunks, start, len);
-        const double tChunkMap =
-            timeVariant(vChunkMap, cOut, chunkSize, numChunks, start, len);
-        const double tScan =
-            timeVariant(vScan, cOut, chunkSize, numChunks, start, len);
+        const double tMeanLog = timeVariant(vMeanLog, cOut, chunkSize, numChunks, start, len);
+        const double tCoef = timeVariant(vCoef, cOut, chunkSize, numChunks, start, len);
+        const double tChunkMap = timeVariant(vChunkMap, cOut, chunkSize, numChunks, start, len);
+        const double tScan = timeVariant(vScan, cOut, chunkSize, numChunks, start, len);
         const double tYc = timeVariant(vYc, ycOut, chunkSize, numChunks, start, len);
         const double tOut = timeVariant(vOut, nOut, chunkSize, numChunks, start, len);
 
@@ -136,29 +140,20 @@ int main() {
         const double stageSum = times.coefficientDesign + times.chunkMap + times.scan +
                                 times.rerun + times.gather;
 
-        // Include validation, metadata, allocation and dispatch in the public call.
         auto libraryCall = [&]() {
-            auto y = vdsp::biquad<double>(bx, bc, kSf, 1.0 / std::sqrt(2.0),
-                                          chunkSizeRequest, vdsp::LowPass);
-            return y.dim(0).extent();
+            auto y = vdsp::biquad::lowpass(vx, vc, kSf, 1.0 / std::sqrt(2.0), chunkSizeRequest).eval();
+            return y.size();
         };
         libraryCall();
         const auto la = Clock::now();
-        for (int r = 0; r < reps; ++r) {
-            (void)libraryCall();
-        }
+        for (int r = 0; r < reps; ++r) (void)libraryCall();
         const auto lb = Clock::now();
         const double tLibrary = elapsedMs(la, lb) / reps;
 
-        // Measure the host cutoff scan separately.
-        auto validationScan = [&]() {
-            return vdsp::detail::invalidCutOffCount(bc.data(), N);
-        };
+        auto validationScan = [&]() { return vdsp::detail::invalidCutOffCount(bc.data(), N); };
         volatile int sink = validationScan();
         const auto va = Clock::now();
-        for (int r = 0; r < reps; ++r) {
-            sink = validationScan();
-        }
+        for (int r = 0; r < reps; ++r) sink = validationScan();
         (void)sink;
         const auto vb = Clock::now();
         const double tValidation = elapsedMs(va, vb) / reps;

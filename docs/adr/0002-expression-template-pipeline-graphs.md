@@ -1,6 +1,6 @@
 # ADR 0002 — Expression-template pipeline graphs
 
-Status: Proposed (Deferred — Not Implemented)
+Status: Tier 1: Implemented (Tier 2 Deferred)
 
 ## Constraint
 

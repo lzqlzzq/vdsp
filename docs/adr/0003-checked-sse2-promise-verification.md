@@ -47,7 +47,9 @@ Address the two existing operators in dedicated branches without bundling
 unrelated changes into `feat/fir`:
 
 1. `fix/sinc_interp-checked-sse2`: Replace the `lanes == 2` scalar tail
-   `unsafe_promise_clamped` path in `src/sinc_interp/pipeline.hpp` with a
+   `unsafe_promise_clamped` path in `src/sinc_interp/pipeline.hpp`
+   (`src/sinc_interp/` was subsequently renamed to `src/interp/`, where this
+   `lanes == 2` scalar tail fix is applied) with a
    guarded clamped `select`, covering both `SSE2` and ARM64 `NEON` `double`
    even-tap execution under `-check_unsafe_promises`.
 2. `fix/biquad-checked-sse2`: Isolate and rewrite the non-FMA `strict_float`
