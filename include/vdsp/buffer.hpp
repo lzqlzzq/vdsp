@@ -26,8 +26,14 @@ concept Sample = std::same_as<T, float> || std::same_as<T, double>;
 template<typename S>
 concept ArithmeticScalar = std::is_arithmetic_v<S> && !std::same_as<S, bool>;
 
-template<typename Derived, Sample T, bool Packed>
-class ExprBase;
+template<typename T, bool Packed>
+class BasicExpr;
+
+template<Sample T>
+using Expr = BasicExpr<T, false>;
+
+template<Sample T>
+using PackedExpr = BasicExpr<T, true>;
 
 namespace detail {
 struct StageTag {};
@@ -65,8 +71,7 @@ public:
     ~Buffer() = default;
 
     // Value assignment from single-sequence lazy expression (no implicit converting constructor).
-    template<typename Derived>
-    Buffer &operator=(const ExprBase<Derived, T, false> &expr) requires Sample<T>;
+    Buffer &operator=(const BasicExpr<T, false> &expr) requires Sample<T>;
 
     // Explicit in-place pipe chain (compile-time restricted to length-preserving stages; zero reallocation).
     template<PipeStage Stage>
@@ -85,14 +90,10 @@ public:
     Buffer &operator*=(const Buffer &rhs) requires Sample<T>;
     Buffer &operator/=(const Buffer &rhs) requires Sample<T>;
 
-    template<typename Derived>
-    Buffer &operator+=(const ExprBase<Derived, T, false> &rhs) requires Sample<T>;
-    template<typename Derived>
-    Buffer &operator-=(const ExprBase<Derived, T, false> &rhs) requires Sample<T>;
-    template<typename Derived>
-    Buffer &operator*=(const ExprBase<Derived, T, false> &rhs) requires Sample<T>;
-    template<typename Derived>
-    Buffer &operator/=(const ExprBase<Derived, T, false> &rhs) requires Sample<T>;
+    Buffer &operator+=(const BasicExpr<T, false> &rhs) requires Sample<T>;
+    Buffer &operator-=(const BasicExpr<T, false> &rhs) requires Sample<T>;
+    Buffer &operator*=(const BasicExpr<T, false> &rhs) requires Sample<T>;
+    Buffer &operator/=(const BasicExpr<T, false> &rhs) requires Sample<T>;
 
     std::size_t size() const noexcept { return size_; }
     T *data() noexcept { return data_; }
@@ -161,8 +162,7 @@ public:
     PackedBuffer &operator=(PackedBuffer &&) noexcept = default;
 
     // Value assignment from packed lazy expression.
-    template<typename Derived>
-    PackedBuffer &operator=(const ExprBase<Derived, T, true> &expr) requires Sample<T>;
+    PackedBuffer &operator=(const BasicExpr<T, true> &expr) requires Sample<T>;
 
     // Explicit in-place pipe chain (compile-time restricted to length-preserving stages; zero reallocation).
     template<PipeStage Stage>
@@ -181,14 +181,10 @@ public:
     PackedBuffer &operator*=(const PackedBuffer &rhs) requires Sample<T>;
     PackedBuffer &operator/=(const PackedBuffer &rhs) requires Sample<T>;
 
-    template<typename Derived>
-    PackedBuffer &operator+=(const ExprBase<Derived, T, true> &rhs) requires Sample<T>;
-    template<typename Derived>
-    PackedBuffer &operator-=(const ExprBase<Derived, T, true> &rhs) requires Sample<T>;
-    template<typename Derived>
-    PackedBuffer &operator*=(const ExprBase<Derived, T, true> &rhs) requires Sample<T>;
-    template<typename Derived>
-    PackedBuffer &operator/=(const ExprBase<Derived, T, true> &rhs) requires Sample<T>;
+    PackedBuffer &operator+=(const BasicExpr<T, true> &rhs) requires Sample<T>;
+    PackedBuffer &operator-=(const BasicExpr<T, true> &rhs) requires Sample<T>;
+    PackedBuffer &operator*=(const BasicExpr<T, true> &rhs) requires Sample<T>;
+    PackedBuffer &operator/=(const BasicExpr<T, true> &rhs) requires Sample<T>;
 
     // Unpack sequences: copy independent zero-based buffers when inplace = false (default);
     // return zero-copy cropped sub-buffer views sharing storage when inplace = true.

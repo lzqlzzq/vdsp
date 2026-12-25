@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -52,14 +53,9 @@ void testDiamondDeduplication() {
     auto filtered = x | vdsp::fir::lowpass(cut, 48000.0, 15, 32);
     auto diamond = (filtered | vdsp::biquad::lowpass(cut, 48000.0, 0.707, 32)) + 0.5 * filtered;
 
-    // Verify FlatGraph deduplicated the shared FIR upstream node to a single node.
-    vdsp::detail::FlatGraph g;
-    g.root = diamond.derived().lower(g);
-    int firNodes = 0;
-    for (std::size_t i = 0; i < g.size(); ++i) {
-        if (g.at(i).kind == vdsp::detail::OpKind::Fir) ++firNodes;
-    }
-    check(firNodes == 1, "diamond DAG deduplicates shared FIR node");
+    const auto stats = vdsp::detail::inspect_dag(diamond);
+    check(stats.totalNodes == 5 && stats.leafNodes == 1 && stats.activeAfterFold == 4,
+          "diamond shares the FIR node and folds its scalar gain");
 
     const auto y = diamond.eval();
     const auto fRef = (x | vdsp::fir::lowpass(cut, 48000.0, 15, 32)).eval();
@@ -189,10 +185,111 @@ void testInPlaceAndAliasing() {
     expectInvalid([&] { (x + 1.0).eval_into(wrongSize); });
 }
 
-void testLargeGraphOverflow() {
-    // Build an expression graph with > FlatGraph::kInlineCapacity (16) active nodes
-    // so FlatGraph, SmallVec, and SmallBufferVec overflow paths and freePool reuse
-    // are all exercised cleanly.
+void testLeafAndSingleStage() {
+    Buffer<double> x{1, 2, 3, 4}, y{5, 6, 7, 8};
+    vdsp::Expr<double> leaf(x);
+    auto copy = leaf.eval(Backend::Cpu);
+    check(copy.data() != x.data() && copy[3] == x[3], "leaf evaluation returns an independent copy");
+    leaf.eval_into(x);
+    check(x[0] == 1, "self copy preserves the leaf");
+    const auto *ptr = y.data();
+    (x + y).eval_into(y, Backend::Cpu);
+    check(y.data() == ptr && y[0] == 6 && y[3] == 12, "binary write into second input");
+    y = x + x;
+    check(y.data() == ptr && y[1] == 4, "shared leaf assignment");
+
+    std::vector<double> data{1, 2, 3, 4, 5};
+    Buffer<double> src(data.data(), 4, true), dst(data.data() + 1, 4, true);
+    vdsp::Expr<double>(src).eval_into(dst);
+    check(dst[3] == 4, "overlapping leaf copy");
+    (src + x).eval_into(dst);
+    check(dst[0] == 2 && dst[3] == 7, "overlapping binary write");
+
+    PackedBuffer<double> px(x, {0, 2}), py(y, {0, 1});
+    vdsp::PackedExpr<double> packed(px);
+    expectInvalid([&] { packed.eval_into(py); });
+    expectInvalid([&] { (void)(px + py).eval(); });
+    const auto *packedPtr = py.buffer().data();
+    py = px * 3.0;
+    check(py.buffer().data() == packedPtr && py.indices() == px.indices() && py.buffer()[3] == 12,
+          "packed assignment updates indices on reuse");
+    packed.eval_into(py.buffer());
+    check(py.buffer()[2] == 3, "packed leaf writes a plain destination");
+
+    auto sum = x + y;
+    auto saved = std::move(y);
+    expectInvalid([&] { (void)sum.eval(); });
+    expectInvalid([&] { leaf.eval_into(y); });
+    y = std::move(saved);
+    check(sum.eval()[0] == 3, "binary inputs resolve again after restoration");
+}
+
+void testRuntimeDynamicComposition() {
+    Buffer<double> x(128), cut(128, 2400.0);
+    for (std::size_t i = 0; i < x.size(); ++i) x[i] = std::sin(0.2 * static_cast<double>(i));
+    PackedBuffer<double> px(x, {0, 47, 89});
+    PackedBuffer<double> pc(cut, px.indices());
+    vdsp::Expr<double> y(x);
+    vdsp::PackedExpr<double> py(px);
+    auto expected = x;
+    auto packedExpected = px;
+    for (int s = 0; s < 6; ++s) {
+        y = y | vdsp::biquad::lowpass(cut, 48000.0, 0.707, 32);
+        py = py | vdsp::biquad::lowpass(pc, 48000.0, 0.707, 32);
+        expected = vdsp::biquad::lowpass(expected, cut, 48000.0, 0.707, 32).eval();
+        packedExpected = vdsp::biquad::lowpass(packedExpected, pc, 48000.0, 0.707, 32).eval();
+    }
+    const auto packed = py.eval();
+    check(packed.indices() == px.indices() && packed.size() == px.size(), "runtime packed domain");
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        check(std::abs(packed.buffer()[i] - packedExpected.buffer()[i]) < 1e-12, "packed cascade");
+    }
+    for (bool flag : {false, true}) {
+        auto branch = y;
+        if (flag) branch = branch | vdsp::fir::lowpass(cut, 48000.0, 15, 32);
+        const auto actual = branch.eval();
+        const auto ref = flag ? vdsp::fir::lowpass(expected, cut, 48000.0, 15, 32).eval() : expected;
+        for (std::size_t i = 0; i < x.size(); ++i) {
+            check(std::abs(actual[i] - ref[i]) < 1e-12, "conditional runtime cascade");
+        }
+    }
+
+    // Planning is per evaluation. Mutating a borrowed control changes the next result.
+    Buffer<double> ratios(x.size(), 1.0);
+    auto resample = vdsp::interp::sinc(x, ratios, 16);
+    check(resample.eval().size() == x.size(), "initial dynamic length");
+    ratios.fill(2.0);
+    check(resample.eval().size() == 2 * x.size(), "replan after ratio mutation");
+    auto filter = vdsp::fir::lowpass(x, cut, 48000.0, 15, 32);
+    (void)filter.eval();
+    cut[65] = 9000.0;
+    const auto updated = filter.eval();
+    const auto fresh = vdsp::fir::lowpass(x, cut, 48000.0, 15, 32).eval();
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        check(std::abs(updated[i] - fresh[i]) < 1e-12, "replan after cutoff mutation");
+    }
+
+    auto movedExpr = std::move(y);
+    expectInvalid([&] { (void)y.eval(); });
+    expectInvalid([&] { (void)(y + x).eval(); });
+    auto movedControl = std::move(cut);
+    expectInvalid([&] { (void)movedExpr.eval(); });
+    expectInvalid([&] { (void)filter.eval(); });
+    cut = std::move(movedControl);
+    auto movedSignal = std::move(x);
+    expectInvalid([&] { (void)movedExpr.eval(); });
+    x = std::move(movedSignal);
+    check(movedExpr.eval().size() == x.size(), "restored borrowed buffers resolve again");
+
+    auto movedPackedControl = std::move(pc);
+    expectInvalid([&] { (void)py.eval(); });
+    pc = std::move(movedPackedControl);
+    auto movedPackedSignal = std::move(px);
+    expectInvalid([&] { (void)py.eval(); });
+    px = std::move(movedPackedSignal);
+}
+
+void testLargeGraph() {
     const std::size_t n = 64;
     Buffer<double> x(n), cut(n, 2000.0);
     for (std::size_t i = 0; i < n; ++i) x[i] = std::sin(0.1 * static_cast<double>(i)) + 1.5;
@@ -208,9 +305,25 @@ void testLargeGraphOverflow() {
     auto expr = (s1 + s2) + (s3 + s4) + (s5 + s6) + (s7 + s8) +
                 (s1 * s2) + (s3 * s4) + (s5 * s6) + (s7 * s8);
 
-    vdsp::detail::FlatGraph g;
-    g.root = expr.derived().lower(g);
-    check(g.size() > vdsp::detail::FlatGraph::kInlineCapacity, "graph exceeds inline capacity");
+    const auto stats = vdsp::detail::inspect_dag(expr);
+    check(stats.totalNodes == 24 && stats.leafNodes == 1, "shared multibranch graph");
+
+    vdsp::Expr<double> chain(x);
+    auto expected = x;
+    for (int stage = 0; stage < 64; ++stage) {
+        chain = chain | vdsp::biquad::lowpass(cut, 48000.0, 0.707, 32);
+        expected = vdsp::biquad::lowpass(expected, cut, 48000.0, 0.707, 32).eval();
+    }
+    check(vdsp::detail::inspect_dag(chain).activeAfterFold == 65, "64 active stages and a leaf");
+    const auto cascade = chain.eval();
+    for (std::size_t i = 0; i < n; ++i) {
+        check(std::abs(cascade[i] - expected[i]) < 1e-12, "64-stage runtime cascade");
+    }
+
+    // Both traversal and destruction must have bounded call stack depth.
+    vdsp::Expr<double> deep(x);
+    for (int stage = 0; stage < 50000; ++stage) deep = deep + 1.0;
+    check(deep.eval()[0] == x[0] + 50000.0, "deep runtime chain");
 
     const auto outEval = expr.eval();
     Buffer<double> outInto(n, 0.0);
@@ -235,9 +348,10 @@ void testLargeGraphOverflow() {
 void testConcurrency() {
     Buffer<float> x(512), cut(512, 1800.0f);
     for (std::size_t i = 0; i < 512; ++i) x[i] = std::sin(0.05f * static_cast<float>(i));
-    const auto ref =
+    const auto shared =
         ((x | vdsp::fir::lowpass(cut, 48000.0, 31, 64) | vdsp::biquad::lowpass(cut, 48000.0, 0.707, 64)) +
-         0.2f * x).eval();
+         0.2f * x);
+    const auto ref = shared.eval();
 
     std::atomic<int> failures{0};
     std::vector<std::thread> threads;
@@ -245,9 +359,7 @@ void testConcurrency() {
         threads.emplace_back([&] {
             try {
                 for (int iter = 0; iter < 5; ++iter) {
-                    const auto out =
-                        ((x | vdsp::fir::lowpass(cut, 48000.0, 31, 64) |
-                          vdsp::biquad::lowpass(cut, 48000.0, 0.707, 64)) + 0.2f * x).eval();
+                    const auto out = shared.eval();
                     for (std::size_t i = 0; i < ref.size(); ++i) {
                         if (std::abs(out[i] - ref[i]) > 1e-6f) {
                             ++failures;
@@ -304,7 +416,9 @@ int main(int argc, char **argv) {
         testRvalueCaptureLifetime();
         testMultiRatePipelines();
         testInPlaceAndAliasing();
-        testLargeGraphOverflow();
+        testLeafAndSingleStage();
+        testRuntimeDynamicComposition();
+        testLargeGraph();
         testConcurrency();
         std::puts("expr tests passed");
         return 0;

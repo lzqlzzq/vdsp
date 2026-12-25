@@ -102,14 +102,7 @@ void execute_fir(Backend backend, Buffer<T> &out, const Buffer<T> &x,
     const auto *highData =
         params.highCutOff ? reinterpret_cast<const T *>(params.highCutOff->halide.data()) : nullptr;
 
-    bool constant = true;
-    if (params.constantCutOff >= 0) {
-        constant = (params.constantCutOff != 0);
-    } else {
-        for (int i = 0; i < total; ++i) {
-            constant &= lowData[i] == lowData[0] && (!highData || highData[i] == highData[0]);
-        }
-    }
+    const bool constant = params.constantCutOff != 0;
 
     const int chunk = std::min(static_cast<int>(params.chunkSize), total);
     const int taps = static_cast<int>(params.taps);
@@ -322,31 +315,92 @@ bool FirOp::validate(Backend backend, std::int32_t total,
     return constant;
 }
 
-template<Sample T>
-void FirOp::run_single(Backend backend, Buffer<T> &out, const Buffer<T> &in,
-                       const FirParams &params, ExecutionFrame &frame) const {
-    execute_fir<T>(backend, out, in, {}, params, frame);
-}
+namespace {
 
 template<Sample T>
-void FirOp::run_packed(Backend backend, Buffer<T> &out, const Buffer<T> &in,
-                       std::span<const std::size_t> indices, const FirParams &params,
-                       ExecutionFrame &frame) const {
-    execute_fir<T>(backend, out, in, indices, params, frame);
+class FirPrimitive final : public Primitive<T> {
+public:
+    FirPrimitive(ControlRef<T> low, std::optional<ControlRef<T>> high, double sf,
+                 std::size_t taps, std::size_t chunkSize, std::uint8_t response,
+                 Window window, Boundary boundary)
+        : lowCutOff_(std::move(low)), highCutOff_(std::move(high)), sf_(sf),
+          taps_(taps), chunkSize_(chunkSize), response_(response), window_(window),
+          boundary_(boundary) {}
+
+    bool aliases_control(const BufferStorage *dst) const noexcept override {
+        return buffers_alias(lowCutOff_.storage(), dst) ||
+               (highCutOff_ && buffers_alias(highCutOff_->storage(), dst));
+    }
+
+    NodePlan plan(Backend backend, std::span<const ClockDomain> inputs) const override {
+        const auto &in = inputs.front();
+        if (const auto *idx = lowCutOff_.indices(); idx && !std::ranges::equal(*idx, in.indices)) {
+            invalid(op, "packed cutoff indices must match signal indices");
+        }
+        if (highCutOff_) {
+            const auto *idx = highCutOff_->indices();
+            if (idx && !std::ranges::equal(*idx, in.indices)) {
+                invalid(op, "packed high cutoff indices must match signal indices");
+            }
+        }
+        const bool constant = FirOp::validate<T>(backend, in.length, in.indices, params());
+        auto result = preserve_domain(in);
+        result.aux = constant ? 1 : 0;
+        return result;
+    }
+
+private:
+    const ControlRef<T> lowCutOff_;
+    const std::optional<ControlRef<T>> highCutOff_;
+    const double sf_;
+    const std::size_t taps_, chunkSize_;
+    const std::uint8_t response_;
+    const Window window_;
+    const Boundary boundary_;
+
+    FirParams params(std::int8_t constantCutOff = 0) const noexcept {
+        return {lowCutOff_.storage(), highCutOff_ ? highCutOff_->storage() : nullptr,
+                sf_, taps_, chunkSize_, response_, static_cast<std::uint8_t>(window_),
+                static_cast<std::uint8_t>(boundary_), constantCutOff};
+    }
+
+    void eval_single(Backend backend, SignalBuffers<T> inputs, const NodePlan &plan,
+                     Buffer<T> &out, ExecutionFrame &frame) const override {
+        execute_fir(backend, out, *inputs[0], {}, params(static_cast<std::int8_t>(plan.aux)), frame);
+    }
+
+    void eval_packed(Backend backend, SignalBuffers<T> inputs, std::span<const ClockDomain> domains,
+                     const NodePlan &plan, Buffer<T> &out, ExecutionFrame &frame) const override {
+        execute_fir(backend, out, *inputs[0], domains[0].indices,
+                    params(static_cast<std::int8_t>(plan.aux)), frame);
+    }
+};
+
+}  // namespace
+}  // namespace vdsp::detail
+
+namespace vdsp::fir::detail {
+
+template<Sample T, bool Packed>
+BasicExpr<T, Packed> make_fir_expr(BasicExpr<T, Packed> in, ControlRef<T> lowCutOff,
+                                  std::optional<ControlRef<T>> highCutOff, double sf,
+                                  std::size_t taps, std::size_t chunkSize, std::uint8_t response,
+                                  Window window, Boundary boundary) {
+    return vdsp::detail::make_prim_node<T, Packed>(
+        vdsp::detail::FirPrimitive<T>(std::move(lowCutOff), std::move(highCutOff), sf, taps,
+                                      chunkSize, response, window, boundary), in);
 }
 
-#define VDSP_INSTANTIATE_FIR(T)                                                                         \
-    template bool FirOp::validate<T>(Backend, std::int32_t, std::span<const std::size_t>,               \
-                                     const FirParams &);                                                \
-    template void FirOp::run_single<T>(Backend, Buffer<T> &, const Buffer<T> &, const FirParams &,      \
-                                       ExecutionFrame &) const;                                         \
-    template void FirOp::run_packed<T>(Backend, Buffer<T> &, const Buffer<T> &,                         \
-                                       std::span<const std::size_t>, const FirParams &,                 \
-                                       ExecutionFrame &) const;
+#define VDSP_INSTANTIATE_FIR(T, P)                                                           \
+    template BasicExpr<T, P> make_fir_expr(BasicExpr<T, P>, ControlRef<T>,                    \
+        std::optional<ControlRef<T>>, double, std::size_t, std::size_t, std::uint8_t,         \
+        Window, Boundary);
 
-VDSP_INSTANTIATE_FIR(float)
-VDSP_INSTANTIATE_FIR(double)
+VDSP_INSTANTIATE_FIR(float, false)
+VDSP_INSTANTIATE_FIR(float, true)
+VDSP_INSTANTIATE_FIR(double, false)
+VDSP_INSTANTIATE_FIR(double, true)
 
 #undef VDSP_INSTANTIATE_FIR
 
-}  // namespace vdsp::detail
+}  // namespace vdsp::fir::detail

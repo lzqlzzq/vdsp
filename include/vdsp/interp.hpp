@@ -16,40 +16,15 @@ enum class Padding { ZeroPad, ClampPad, ReflectPad, CircularPad };
 
 namespace detail {
 
-struct FixedRateTag {};
+using vdsp::detail::ControlRef;
 
-template<typename InExpr, typename RateCap, Sample T, bool Packed>
-struct InterpSincExpr : vdsp::ExprBase<InterpSincExpr<InExpr, RateCap, T, Packed>, T, Packed> {
-    InExpr input;
-    RateCap rate;
-    double fixedRatio;
-    std::size_t taps;
-    Padding padding;
+template<Sample T, bool Packed>
+BasicExpr<T, Packed> make_sinc_fixed_expr(BasicExpr<T, Packed> in, double ratio,
+                                         std::size_t taps, Padding padding);
 
-    InterpSincExpr(InExpr in, RateCap r, double ratio, std::size_t numTaps, Padding pad)
-        : input(std::move(in)), rate(std::move(r)), fixedRatio(ratio), taps(numTaps), padding(pad) {}
-
-    std::int32_t lower(vdsp::detail::FlatGraph &graph) const {
-        if (const auto existing = graph.find_expr(this->id()); existing >= 0) return existing;
-        const auto inIdx = input.lower(graph);
-        vdsp::detail::FlatNode node;
-        node.exprId = this->id();
-        node.kind = vdsp::detail::OpKind::InterpSinc;
-        node.in0 = inIdx;
-        if constexpr (std::same_as<RateCap, FixedRateTag>) {
-            node.p0 = fixedRatio;
-            node.e1 = 0;
-        } else {
-            node.ctrl0 = vdsp::detail::control_storage(rate);
-            node.ctrl0Indices = vdsp::detail::control_indices(rate);
-            node.e1 = 1;
-        }
-        node.s0 = taps;
-        node.e0 = static_cast<std::uint8_t>(padding);
-        node.packed = Packed;
-        return graph.add_node(node);
-    }
-};
+template<Sample T, bool Packed>
+BasicExpr<T, Packed> make_sinc_var_expr(BasicExpr<T, Packed> in, ControlRef<T> ratios,
+                                       std::size_t taps, Padding padding);
 
 struct InterpSincFixedStage : vdsp::detail::StageTag {
     static constexpr bool preserves_length = false;
@@ -60,27 +35,23 @@ struct InterpSincFixedStage : vdsp::detail::StageTag {
 
     template<SignalInput In>
     auto operator()(In &&in) const {
-        auto sig = vdsp::detail::capture_signal(std::forward<In>(in));
-        return InterpSincExpr<decltype(sig), FixedRateTag, signal_sample_t<In>, signal_is_packed_v<In>>(
-            std::move(sig), FixedRateTag{}, ratio, taps, padding);
+        return make_sinc_fixed_expr(vdsp::detail::as_expr(std::forward<In>(in)), ratio, taps, padding);
     }
 };
 
-template<typename CCap>
+template<ControlInput C>
 struct InterpSincVarStage : vdsp::detail::StageTag {
     static constexpr bool preserves_length = false;
-    using control_type = typename CCap::value_object;
 
-    CCap ratios;
+    ControlRef<control_sample_t<C>> ratios;
     std::size_t taps;
     Padding padding;
 
     template<SignalInput In>
-        requires CompatibleControl<In, control_type>
+        requires CompatibleControl<In, C>
     auto operator()(In &&in) const {
-        auto sig = vdsp::detail::capture_signal(std::forward<In>(in));
-        return InterpSincExpr<decltype(sig), CCap, signal_sample_t<In>, signal_is_packed_v<In>>(
-            std::move(sig), ratios, 0.0, taps, padding);
+        return make_sinc_var_expr(vdsp::detail::as_expr(std::forward<In>(in)), ratios,
+                                taps, padding);
     }
 };
 
@@ -93,9 +64,8 @@ inline auto sinc(double ratio, std::size_t taps, Padding padding = Padding::Zero
 
 template<ControlInput C>
 auto sinc(C &&ratios, std::size_t taps, Padding padding = Padding::ZeroPad) {
-    auto cap = vdsp::detail::capture_object(std::forward<C>(ratios));
-    return detail::InterpSincVarStage<decltype(cap)>{
-        {}, std::move(cap), taps, padding};
+    return detail::InterpSincVarStage<std::remove_cvref_t<C>>{
+        {}, detail::ControlRef<control_sample_t<C>>(std::forward<C>(ratios)), taps, padding};
 }
 
 // Direct functional builders

@@ -1,9 +1,38 @@
 # Expression-Template Pipelines
 
 Include [`<vdsp/expr.hpp>`](../include/vdsp/expr.hpp) or the umbrella header
-[`<vdsp/vdsp.hpp>`](../include/vdsp/vdsp.hpp). All `vdsp` DSP operators return
-lazy, stack-allocated CRTP expression nodes (`vdsp::ExprBase<Derived, T, Packed>`)
-and pipe stage closures (`vdsp::PipeStage`).
+[`<vdsp/vdsp.hpp>`](../include/vdsp/vdsp.hpp).
+Use `vdsp::Expr<T>` for a single signal and `vdsp::PackedExpr<T>` for a
+[packed batch](buffer.md). These aliases select `vdsp::BasicExpr<T, false>`
+and `vdsp::BasicExpr<T, true>`. Both accept `float` or `double` samples.
+
+## Build a Pipeline at Runtime
+
+An expression holds a shared reference to the root of a lazy directed acyclic
+graph (DAG). Each stage returns the same expression type for a given sample
+type and packing mode. Use a loop to set the number of stages. Use a condition
+to select a branch. Evaluation reads the current borrowed samples.
+
+```cpp
+#include <vdsp/vdsp.hpp>
+
+vdsp::Buffer<double> cascade(const vdsp::Buffer<double> &x,
+                             const vdsp::Buffer<double> &cut,
+                             int stages, bool addFir) {
+    vdsp::Expr<double> y(x);
+    for (int s = 0; s < stages; ++s) {
+        y = y | vdsp::biquad::lowpass(cut, 48000.0, 0.707, 256);
+    }
+    if (addFir) y = y | vdsp::fir::lowpass(cut, 48000.0, 63, 256);
+    return y.eval();
+}
+```
+
+For a packed signal `px`, start with `vdsp::PackedExpr<double> y(px)`.
+A packed control must have the same sequence starts as the input to its
+stage. A contiguous control must match the total input length. After
+[`interp::sinc`](operators/interp.md), use the new output length and
+sequence starts for subsequent controls.
 
 ## Pipe Chaining and DAG Arithmetic
 
@@ -22,16 +51,27 @@ auto mixed = (0.7f * (filtered | vdsp::biquad::lowpass(cut, 48000.0, 0.707, 256)
             + 0.3f * filtered).eval();
 ```
 
-- **Operators:** Unary `+`, `-`, and binary `+`, `-`, `*`, `/` work on matching
-  `(T, Packed)` signals and `ArithmeticScalar` scalars on both `Buffer<T>` and
-  `PackedBuffer<T>`.
-- **Leaf capture:** Lvalue buffers and control buffers are borrowed by pointer
-  with zero copy and zero heap allocation; rvalue buffers move into
-  `std::shared_ptr<const ...>` so multi-statement expressions and diamond
-  branches never dangle and never copy samples.
-- **DAG deduplication:** Every expression node carries a unique `id()`. Shared
-  subexpressions are lowered once into a stack-buffered `FlatGraph` (inline
-  capacity 16 nodes, zero heap allocation for typical chains and DAGs).
+Unary `+` and `-` and binary `+`, `-`, `*`, and `/` accept buffers and expressions.
+Two signals must have the same sample type and packing mode. Evaluation
+checks their lengths and packed sequence starts. Binary operators also
+accept an `ArithmeticScalar` on either side.
+
+### Ownership and Sharing
+
+- Keep each borrowed lvalue signal and control alive through evaluation.
+  Graph nodes borrow these objects without copying samples. Evaluation
+  resolves their current storage. A moved-from buffer or expression causes
+  `std::invalid_argument` at evaluation.
+- A node owns a signal passed as a non-const rvalue by move. A stage shares
+  ownership of a moved control. A const rvalue requires a copy. Copying an
+  expression shares the graph and its owned objects.
+- The executor identifies shared nodes by pointer identity. In the example,
+  it runs `filtered` once. Independent references to a leaf share a slot when
+  their storage pointer, indices object pointer, and packing mode match.
+  For example, `x + x` has one signal leaf.
+- Each evaluation has a private plan. Concurrent calls can share an expression
+  when inputs and controls remain unchanged and destinations do not overlap.
+  Changes to host buffers between calls take effect on the next evaluation.
 
 ## Evaluation, Assignment, and Explicit In-Place Entry Points
 
@@ -43,7 +83,26 @@ auto mixed = (0.7f * (filtered | vdsp::biquad::lowpass(cut, 48000.0, 0.707, 256)
 | `x \|= stage_chain;` | Strict zero-reallocation in-place execution | Rejected at compile time (`!Stage::preserves_length`) |
 | `x += rhs; -= *= /=` | Strict zero-reallocation compound arithmetic | N/A |
 
-## Pointwise Execution and Affine Folding
+## Execution and Affine Folding
+
+The [executor](../src/expr/executor.cpp) visits the DAG in iterative
+post-order and checks the [backend](runtime.md) of each signal leaf. Each
+operator implements an immutable [`Primitive<T>`](../src/expr/primitive.hpp).
+The executor asks primitives to fold eligible inputs, computes the last use
+of each active node, and validates the full pipeline before dispatch.
+
+A node plan holds the output length, sequence starts, and operator metadata.
+[FIR](operators/fir.md) records whether the cutoff is constant during validation.
+Sinc resampling computes output counts once per evaluation. An operator uses
+the single-sequence path when all inputs and the output have at most one
+sequence. Otherwise it uses the packed path.
+
+The executor recycles compatible temporary buffers after their last use.
+The root can write directly to a compatible destination if it is safe to
+overwrite all overlapping inputs and controls. Otherwise `eval_into` uses
+temporary storage and copies the result to the original allocation.
+
+### Pointwise Arithmetic
 
 - Elementwise arithmetic compiles through the Halide `pointwise` operator
   (`src/pointwise/`, CPU `float32`/`float64` and GPU `float32`, AOT and JIT)
@@ -52,9 +111,11 @@ auto mixed = (0.7f * (filtered | vdsp::biquad::lowpass(cut, 48000.0, 0.707, 256)
   multiplying by a precomputed reciprocal.
 - Linear chains with single consumer (`use_count == 1`), such as `0.7 * a + 0.3 * b`
   or `-x * 2 + 1`, fold into a single `pointwise` dispatch whenever every folded
-  coefficient remains finite and normal in `T` (`c == 0.0 || std::isnormal(static_cast<T>(c))`).
-- Accuracy meets `<= 2 ULP` relative to `double`/`long double` reference across
-  CPU `float` and `double` and GPU `float`.
+  coefficient is zero or remains finite and normal in `T` (`c == 0.0 || std::isnormal(static_cast<T>(c))`).
+- [Pointwise tests](../test/pointwise/pointwise_test.cpp) check individual
+  operations and positive affine combinations against a long-double reference
+  within two ULP. Signed affine combinations use a magnitude-scaled error
+  bound to account for cancellation.
 - On GPU, multi-stage graphs enqueue onto Halide's ordered stream with one
   terminal `device_sync` (draining on error before releasing retained metadata
   and temporaries).

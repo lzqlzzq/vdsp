@@ -14,53 +14,27 @@ enum class Type { LowPass, HighPass };
 
 namespace detail {
 
-template<typename InExpr, typename CCap, Sample T, bool Packed>
-struct BiquadExpr : vdsp::ExprBase<BiquadExpr<InExpr, CCap, T, Packed>, T, Packed> {
-    InExpr input;
-    CCap cutOff;
-    double sf;
-    double Q;
-    std::size_t chunkSize;
-    Type type;
+using vdsp::detail::ControlRef;
 
-    BiquadExpr(InExpr in, CCap cut, double sampleRate, double q, std::size_t chunk, Type t)
-        : input(std::move(in)), cutOff(std::move(cut)), sf(sampleRate), Q(q), chunkSize(chunk), type(t) {}
+template<Sample T, bool Packed>
+BasicExpr<T, Packed> make_biquad_expr(BasicExpr<T, Packed> in, ControlRef<T> cutOff,
+                                     double sf, double Q, std::size_t chunkSize, Type type);
 
-    std::int32_t lower(vdsp::detail::FlatGraph &graph) const {
-        if (const auto existing = graph.find_expr(this->id()); existing >= 0) return existing;
-        const auto inIdx = input.lower(graph);
-        vdsp::detail::FlatNode node;
-        node.exprId = this->id();
-        node.kind = vdsp::detail::OpKind::Biquad;
-        node.in0 = inIdx;
-        node.ctrl0 = vdsp::detail::control_storage(cutOff);
-        node.ctrl0Indices = vdsp::detail::control_indices(cutOff);
-        node.p0 = sf;
-        node.p1 = Q;
-        node.s0 = chunkSize;
-        node.e0 = static_cast<std::uint8_t>(type);
-        node.packed = Packed;
-        return graph.add_node(node);
-    }
-};
-
-template<typename CCap>
+template<ControlInput C>
 struct BiquadStage : vdsp::detail::StageTag {
     static constexpr bool preserves_length = true;
-    using control_type = typename CCap::value_object;
 
-    CCap cutOff;
+    ControlRef<control_sample_t<C>> cutOff;
     double sf;
     double Q;
     std::size_t chunkSize;
     Type type;
 
     template<SignalInput In>
-        requires CompatibleControl<In, control_type>
+        requires CompatibleControl<In, C>
     auto operator()(In &&in) const {
-        auto sig = vdsp::detail::capture_signal(std::forward<In>(in));
-        return BiquadExpr<decltype(sig), CCap, signal_sample_t<In>, signal_is_packed_v<In>>(
-            std::move(sig), cutOff, sf, Q, chunkSize, type);
+        return make_biquad_expr(vdsp::detail::as_expr(std::forward<In>(in)), cutOff,
+                                sf, Q, chunkSize, type);
     }
 };
 
@@ -69,9 +43,8 @@ struct BiquadStage : vdsp::detail::StageTag {
 // Pipe stage closures (preserves_length = true)
 template<ControlInput C>
 auto filter(C &&cutOff, double sf, double Q, std::size_t chunkSize, Type type) {
-    auto cap = vdsp::detail::capture_object(std::forward<C>(cutOff));
-    return detail::BiquadStage<decltype(cap)>{
-        {}, std::move(cap), sf, Q, chunkSize, type};
+    return detail::BiquadStage<std::remove_cvref_t<C>>{
+        {}, detail::ControlRef<control_sample_t<C>>(std::forward<C>(cutOff)), sf, Q, chunkSize, type};
 }
 
 template<ControlInput C>
