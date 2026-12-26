@@ -15,8 +15,8 @@ struct FirParams {
     std::size_t taps = 0;
     std::size_t chunkSize = 0;
     std::uint8_t response = 0;
-    std::uint8_t window = 0;
-    std::uint8_t boundary = 0;
+    int window = 0;
+    int boundary = 0;
     std::int8_t constantCutOff = 0;
 };
 

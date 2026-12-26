@@ -62,16 +62,17 @@ void transfer_roundtrip(vdsp::Backend backend) {
 ## Synchronization and Lifetime
 
 - Expression evaluation submits all dependent stages onto Halide's ordered
-  device stream via `runtime::enqueue(...)`, retains per-stage uploaded metadata
+  device stream via `ExecutionFrame::enqueue(...)`, retains per-stage uploaded metadata
   and temporary device buffers in an `ExecutionFrame`, and executes **one
   terminal `device_sync`** (`runtime::finish`) on the final output before
-  returning.
+  returning. Large [FIR waves](operators/fir.md) can require an earlier drain.
 - If an intermediate stage fails on GPU, the `ExecutionFrame` destructor drains
   outstanding device work via `device_sync` before releasing retained buffers.
 - Because device execution finishes before `.eval()` / `.eval_into()` / `|=`
   returns, caller input buffers may be destroyed or reused immediately after
   return without racing asynchronous kernels.
-- Dirty flags (`host_dirty`, `device_dirty`) track each `Buffer` descriptor.
+- Dirty flags reflect shared sample ranges in the root allocation. A view
+  spanning incompatible edits must be synchronized through its slices.
   Callers modifying host memory of a GPU-resident buffer directly through
   `data()` / `operator[]` must call `set_host_dirty()` and `copy_to_device()`.
 
@@ -101,9 +102,11 @@ behind the same public headers and `vdsp::vdsp` CMake target:
   `std::invalid_argument`.
 - JIT compilation errors, kernel execution errors, device allocation/copy
   failures, and device synchronization errors throw `std::runtime_error`.
-- Every AOT kernel is compiled with `-user_context` and invoked with a
-  stack-local, mutex-protected `runtime::ErrorContext` (`Halide::JITUserContext`
-  in JIT mode). Concurrent calls on independent buffers are thread-safe.
+- AOT kernels use `-user_context`. CPU invocation uses a stack context.
+  GPU submissions keep separate mutex-protected error contexts at stable
+  addresses until synchronization. JIT submissions use an explicit
+  `Halide::JITUserContext` with the same error handling. Concurrent calls
+  on independent buffers are thread-safe.
 
 ## Internal Operator Primitives (`src/runtime/`)
 

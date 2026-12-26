@@ -1,5 +1,6 @@
 #include "design.hpp"
 #include "op.hpp"
+#include "wave.hpp"
 #include "buffer/buffer_storage.hpp"
 #include "runtime/runtime.hpp"
 #include "utils/divider.hpp"
@@ -71,23 +72,15 @@ void enqueue_fir(Backend backend, Halide::Runtime::Buffer<T> &out,
         return fir::pipeline(packed, target, t, input, filter, metadata, b, n, m, magic, s)
             .compile_to_callable({input, filter, metadata, b, n, m, magic, s}, target);
     });
-    auto divider = makeDivider(chunk);
-    h.set_host_dirty();
-    plan.set_host_dirty();
-    runtime::enqueue(op, backend, out, fn, x, h, plan, base, taps, static_cast<int>(mode),
-                     divider.magic, divider.shift);
 #else
     auto fn =
         packed ? generated::fir_packed(backend, x.type()) : generated::fir_single(backend, x.type());
+#endif
     auto divider = makeDivider(chunk);
     h.set_host_dirty();
     plan.set_host_dirty();
-    runtime::enqueue(op, backend, out, fn, runtime::raw(x), runtime::raw(h), runtime::raw(plan),
+    frame.enqueue(op, out, fn, x, frame.metadata(h), frame.metadata(plan),
                      base, taps, static_cast<int>(mode), divider.magic, divider.shift);
-#endif
-    frame.retain(h);
-    frame.retain(plan);
-    frame.record_output(out);
 }
 
 template<Sample T>
@@ -149,7 +142,13 @@ void execute_fir(Backend backend, Buffer<T> &out, const Buffer<T> &x,
 
     Frequencies constantKey{};
     const std::size_t numSeq = packed ? indices.size() : 1;
+    std::size_t retainedBytes = 0;
     while (begin < total) {
+        if (retainedBytes >= (64u << 20)) {
+            frame.sync(op, outHalide.raw_buffer());
+            retainedBytes = 0;
+        }
+        const int waveEnd = begin + std::min(total - begin, max_wave_samples(packed));
         const std::size_t maxPieces =
             std::min(static_cast<std::size_t>(total),
                      static_cast<std::size_t>(total - 1) / static_cast<std::size_t>(chunk) + numSeq);
@@ -176,17 +175,22 @@ void execute_fir(Backend backend, Buffer<T> &out, const Buffer<T> &x,
         Frequencies prevKey{};
         int prevRow = -1;
         int at = begin;
-        while (at < total) {
+        while (at < waveEnd) {
             if (packed && seq + 1 < indices.size() && indices[seq + 1] == static_cast<std::size_t>(at)) {
                 ++seq;
             }
             const int start = packed ? static_cast<int>(indices[seq]) : 0;
             const int limit =
                 (packed && seq + 1 < indices.size()) ? static_cast<int>(indices[seq + 1]) : total;
-            const int end = at + std::min(limit - at, chunk - at % chunk);
+            const int inChunk = at % chunk;
+            const int pieceEnd = at + std::min(limit - at, chunk - inChunk);
+            const int end = std::min(pieceEnd, waveEnd);
             Frequencies key = constantKey;
             if (!constant || at == 0) {
-                key = frequencies(at, end - at);
+                // A packed wave may split a chunk. Both halves must use
+                // the mean of the same complete sequence/chunk intersection.
+                const int pieceBegin = std::max(start, at - inChunk);
+                key = frequencies(pieceBegin, pieceEnd - pieceBegin);
                 constantKey = key;
             }
             if (prevRow < 0 || key != prevKey) {
@@ -231,13 +235,14 @@ void execute_fir(Backend backend, Buffer<T> &out, const Buffer<T> &x,
             }
         }
 
+        if (backend != Backend::Cpu) retainedBytes += table.size_in_bytes() + plan.size_in_bytes();
         if (begin == 0 && at == total) {
             enqueue_fir(backend, outHalide, xHalide, table, plan, begin, taps, mode, chunk, packed,
                         frame);
         } else {
             Halide::Runtime::Buffer<T> dst(crop_varlen_buffer(outHalide, backend, begin, at - begin));
-            enqueue_fir(backend, dst, xHalide, table, plan, begin, taps, mode, chunk, packed, frame);
             frame.retain(dst);
+            enqueue_fir(backend, dst, xHalide, table, plan, begin, taps, mode, chunk, packed, frame);
         }
         begin = at;
     }
@@ -248,7 +253,6 @@ void execute_fir(Backend backend, Buffer<T> &out, const Buffer<T> &x,
     } else {
         outHalide.set_host_dirty(false);
         outHalide.set_device_dirty(true);
-        frame.record_output(outHalide);
     }
     if (allocateOut) {
         out = BufferStorage::adopt_halide(std::move(outHalide));
@@ -274,7 +278,7 @@ bool FirOp::validate(Backend backend, std::int32_t total,
         ((response == Response::High || response == Response::Stop) && params.taps % 2 == 0) ||
         params.chunkSize == 0 ||
         params.chunkSize > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) ||
-        params.window > 3 || params.boundary > 4) {
+        params.window < 0 || params.window > 3 || params.boundary < 0 || params.boundary > 4) {
         invalid(op, "invalid sample rate, taps, chunk size, window or boundary");
     }
     if (!params.lowCutOff) invalid(op, "missing cutoff buffer");
@@ -283,10 +287,11 @@ bool FirOp::validate(Backend backend, std::int32_t total,
     }
     for (const BufferStorage *cut : {params.lowCutOff, params.highCutOff}) {
         if (!cut) continue;
-        if (require_1d_buffer(op, "cutoff", *cut->halide.raw_buffer(), halide_type_of<T>()) != total) {
+        const auto raw = cut->descriptor();
+        if (require_1d_buffer(op, "cutoff", raw, halide_type_of<T>()) != total) {
             invalid(op, "cutoff length mismatch");
         }
-        runtime::require_host(op, "cutoff", *cut->halide.raw_buffer());
+        runtime::require_host(op, "cutoff", raw);
     }
     const auto *lowData = reinterpret_cast<const T *>(params.lowCutOff->halide.data());
     const auto *highData =
@@ -360,8 +365,8 @@ private:
 
     FirParams params(std::int8_t constantCutOff = 0) const noexcept {
         return {lowCutOff_.storage(), highCutOff_ ? highCutOff_->storage() : nullptr,
-                sf_, taps_, chunkSize_, response_, static_cast<std::uint8_t>(window_),
-                static_cast<std::uint8_t>(boundary_), constantCutOff};
+                sf_, taps_, chunkSize_, response_, static_cast<int>(window_),
+                static_cast<int>(boundary_), constantCutOff};
     }
 
     void eval_single(Backend backend, SignalBuffers<T> inputs, const NodePlan &plan,

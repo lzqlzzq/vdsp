@@ -1,6 +1,7 @@
 #include "vdsp/vdsp.hpp"
 
 #include <atomic>
+#include <barrier>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -46,6 +47,12 @@ static_assert(!PipeInPlaceAssignable<Buffer<float>,
                        vdsp::interp::sinc(2.0, 16))>);
 static_assert(!PipeInPlaceAssignable<PackedBuffer<float>, decltype(vdsp::interp::sinc(2.0, 16))>);
 
+static_assert(!vdsp::SignalInput<volatile Buffer<float> &>);
+static_assert(!vdsp::ControlInput<const volatile Buffer<float> &>);
+static_assert(vdsp::CompatibleControl<PackedBuffer<float>, const Buffer<float> &>);
+static_assert(!vdsp::CompatibleControl<Buffer<float>, PackedBuffer<float>>);
+static_assert(!vdsp::CompatibleControl<Buffer<float>, Buffer<double>>);
+
 void testDiamondDeduplication() {
     Buffer<double> x(128), cut(128, 1200.0);
     for (std::size_t i = 0; i < x.size(); ++i) x[i] = std::sin(0.1 * static_cast<double>(i));
@@ -66,6 +73,23 @@ void testDiamondDeduplication() {
 }
 
 void testRvalueCaptureLifetime() {
+    auto rates = vdsp::interp::sinc(2.0, 16) | vdsp::interp::sinc(0.5, 16);
+    static_assert(!PipeInPlaceAssignable<Buffer<float>, decltype(rates)>);
+    auto delayed = Buffer<float>(16, 1.f).copy_to_host() + 1.f;
+    auto batch = [] { return PackedBuffer<float>(Buffer<float>(16, 1000.f), {0, 8}); };
+    auto constBatch = []() -> const PackedBuffer<float> {
+        return PackedBuffer<float>(Buffer<float>(16, 1000.f), {0, 8});
+    };
+    auto extracted = batch().copy_to_host().buffer() + 1.f;
+    auto fromTuple = batch().get<0>() + 1.f;
+    auto fromConstTuple = constBatch().get<0>() + 1.f;
+    auto fromConstBuffer = constBatch().buffer() + 1.f;
+    auto stage = vdsp::fir::lowpass(constBatch().get<0>(), 48000, 3, 4);
+    check(delayed.eval()[0] == 2 && extracted.eval()[0] == 1001 && fromTuple.eval()[0] == 1001 &&
+              fromConstTuple.eval()[0] == 1001 && fromConstBuffer.eval()[0] == 1001,
+          "temporary signal ownership");
+    check((delayed | stage | rates).eval().size() == 16, "temporary control ownership");
+    check(batch().indices()[1] == 8 && constBatch().get<1>()[1] == 8, "temporary starts");
     auto expr = (Buffer<float>{1.f, 2.f, 3.f, 4.f} |
                  vdsp::fir::lowpass(Buffer<float>(4, 1000.f), 48000.0, 3, 4)) * 2.0f;
     // Branch the rvalue-backed expression across two paths without copying or dangling.
@@ -325,6 +349,20 @@ void testLargeGraph() {
     for (int stage = 0; stage < 50000; ++stage) deep = deep + 1.0;
     check(deep.eval()[0] == x[0] + 50000.0, "deep runtime chain");
 
+    // Each thread releases a deep right spine with the same left child.
+    auto shared = x + 2.0;
+    std::barrier ready(4);
+    std::vector<std::thread> releasers;
+    for (int i = 0; i < 4; ++i) {
+        releasers.emplace_back([&] {
+            auto branch = shared;
+            for (int j = 0; j < 20000; ++j) branch = shared + branch;
+            ready.arrive_and_wait();
+        });
+    }
+    for (auto &thread : releasers) thread.join();
+    check(shared.eval()[0] == x[0] + 2.0, "shared child survives concurrent release");
+
     const auto outEval = expr.eval();
     Buffer<double> outInto(n, 0.0);
     expr.eval_into(outInto);
@@ -361,7 +399,8 @@ void testConcurrency() {
                 for (int iter = 0; iter < 5; ++iter) {
                     const auto out = shared.eval();
                     for (std::size_t i = 0; i < ref.size(); ++i) {
-                        if (std::abs(out[i] - ref[i]) > 1e-6f) {
+                        const float diff = std::abs(out[i] - ref[i]);
+                        if (!std::isfinite(diff) || !(diff <= 1e-6f)) {
                             ++failures;
                             return;
                         }
@@ -393,12 +432,42 @@ int testGpu() {
             ((x | vdsp::fir::lowpass(cut, 48000.0, 15, 64) |
               vdsp::biquad::lowpass(cut, 48000.0, 0.707, 64)) + 0.25f * x).eval();
         check(gpuOut.device_dirty() && gpuOut.backend() == backend, "GPU pipeline stays on device");
+        expectInvalid([&] { (void)(gpuOut + 1.0f).eval(Backend::Cpu); });
+        auto cpu = vdsp::Expr<float>(x).eval(Backend::Cpu);
+        auto unary = (x + 1.0f).eval(Backend::Cpu);
+        check(cpu.host_dirty() && !cpu.device_dirty() && !cpu.has_device_allocation() &&
+              !unary.has_device_allocation() && unary[0] == x[0] + 1, "explicit CPU on clean upload");
+        PackedBuffer<float> px(Buffer<float>(n, 1.f), {0, n / 2});
+        px.copy_to_device(backend);
+        auto leaf = vdsp::PackedExpr<float>(px).eval(Backend::Cpu);
+        check(!leaf.buffer().has_device_allocation() && leaf.indices() == px.indices(), "CPU packed leaf");
+        Buffer<float> ratios(n, 1.f);
+        auto table = ((px | vdsp::interp::sinc(2.0, 16)) + 1.f).eval();
+        auto farrow = ((px | vdsp::interp::sinc(ratios, 16)) + 1.f).eval();
+        auto single = ((px.buffer() | vdsp::interp::sinc(ratios, 16)) + 1.f).eval();
+        check(table.copy_to_host().buffer()[0] == 2 && farrow.copy_to_host().buffer()[0] == 2 &&
+              single.copy_to_host()[0] == 2, "retained interpolation metadata");
         gpuOut.copy_to_host();
         for (std::size_t i = 0; i < n; ++i) {
             check(std::abs(gpuOut[i] - cpuRef[i]) < 1e-4f, "GPU multi-stage pipeline matches CPU");
         }
-        // Explicit backend mismatch throws.
-        expectInvalid([&] { (void)(x + 1.0f).eval(Backend::Cpu); });
+        std::vector<float> data(64, 3.f);
+        Buffer<float> external(data.data(), data.size(), true);
+        external.copy_to_device(backend);
+        auto shared = external + 1.f;
+        std::barrier ready(4);
+        std::vector<std::thread> threads;
+        std::atomic<int> failures{0};
+        for (int i = 0; i < 4; ++i) {
+            threads.emplace_back([&] {
+                ready.arrive_and_wait();
+                try {
+                    if (shared.eval().copy_to_host()[0] != 4) ++failures;
+                } catch (...) { ++failures; }
+            });
+        }
+        for (auto &thread : threads) thread.join();
+        check(failures == 0, "concurrent first device use");
     }
     if (!tested) {
         std::puts("SKIP: no GPU backend built");

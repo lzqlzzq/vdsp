@@ -97,7 +97,7 @@ struct ComposedStage : StageTag {
 }  // namespace detail
 
 template<typename X>
-concept SignalInput = requires {
+concept SignalInput = !std::is_volatile_v<std::remove_reference_t<X>> && requires {
     typename detail::SignalTraits<std::remove_cvref_t<X>>::sample_type;
 };
 template<typename X>
@@ -106,7 +106,7 @@ template<typename X>
 inline constexpr bool signal_is_packed_v = detail::SignalTraits<std::remove_cvref_t<X>>::packed;
 
 template<typename C>
-concept ControlInput = requires {
+concept ControlInput = !std::is_volatile_v<std::remove_reference_t<C>> && requires {
     typename detail::ControlTraits<std::remove_cvref_t<C>>::sample_type;
 };
 template<typename C>
@@ -204,11 +204,15 @@ auto operator|(In &&in, Stage &&stage) {
     return std::forward<Stage>(stage)(std::forward<In>(in));
 }
 
+namespace detail {
 template<PipeStage S1, PipeStage S2>
 auto operator|(S1 &&s1, S2 &&s2) {
-    return detail::ComposedStage<std::remove_cvref_t<S1>, std::remove_cvref_t<S2>>{
+    return ComposedStage<std::remove_cvref_t<S1>, std::remove_cvref_t<S2>>{
         {}, std::forward<S1>(s1), std::forward<S2>(s2)};
 }
+
+}  // namespace detail
+using detail::operator|;
 
 // 1D Arithmetic Overloads (+, -, *, /)
 template<SignalInput A>
@@ -313,34 +317,6 @@ Buffer<T> &Buffer<T>::operator|=(Stage &&stage) {
 }
 
 template<BufferElement T>
-template<ArithmeticScalar S>
-Buffer<T> &Buffer<T>::operator+=(S s) requires Sample<T> {
-    (*this + s).eval_into(*this);
-    return *this;
-}
-
-template<BufferElement T>
-template<ArithmeticScalar S>
-Buffer<T> &Buffer<T>::operator-=(S s) requires Sample<T> {
-    (*this - s).eval_into(*this);
-    return *this;
-}
-
-template<BufferElement T>
-template<ArithmeticScalar S>
-Buffer<T> &Buffer<T>::operator*=(S s) requires Sample<T> {
-    (*this * s).eval_into(*this);
-    return *this;
-}
-
-template<BufferElement T>
-template<ArithmeticScalar S>
-Buffer<T> &Buffer<T>::operator/=(S s) requires Sample<T> {
-    (*this / s).eval_into(*this);
-    return *this;
-}
-
-template<BufferElement T>
 Buffer<T> &Buffer<T>::operator+=(const Buffer &rhs) requires Sample<T> {
     (*this + rhs).eval_into(*this);
     return *this;
@@ -400,34 +376,6 @@ template<PipeStage Stage>
              std::invocable<Stage, PackedBuffer<T> &>
 PackedBuffer<T> &PackedBuffer<T>::operator|=(Stage &&stage) {
     std::forward<Stage>(stage)(*this).eval_into(*this);
-    return *this;
-}
-
-template<BufferElement T>
-template<ArithmeticScalar S>
-PackedBuffer<T> &PackedBuffer<T>::operator+=(S s) requires Sample<T> {
-    (*this + s).eval_into(*this);
-    return *this;
-}
-
-template<BufferElement T>
-template<ArithmeticScalar S>
-PackedBuffer<T> &PackedBuffer<T>::operator-=(S s) requires Sample<T> {
-    (*this - s).eval_into(*this);
-    return *this;
-}
-
-template<BufferElement T>
-template<ArithmeticScalar S>
-PackedBuffer<T> &PackedBuffer<T>::operator*=(S s) requires Sample<T> {
-    (*this * s).eval_into(*this);
-    return *this;
-}
-
-template<BufferElement T>
-template<ArithmeticScalar S>
-PackedBuffer<T> &PackedBuffer<T>::operator/=(S s) requires Sample<T> {
-    (*this / s).eval_into(*this);
     return *this;
 }
 

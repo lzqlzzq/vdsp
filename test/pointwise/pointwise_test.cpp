@@ -74,7 +74,7 @@ void checkBufferAffine(const Buffer<T> &got, const Buffer<T> &a, const Buffer<T>
         const long double ref = ax + by + gl;
         const long double diff = std::abs(static_cast<long double>(got[i]) - ref);
         const long double bound = 2.0L * eps * (std::abs(ax) + std::abs(by) + std::abs(gl) + std::abs(ref));
-        if (diff > bound) {
+        if (!std::isfinite(diff) || !(diff <= bound)) {
             std::fprintf(stderr, "%s mismatch at %zu: got=%.17g ref=%.17Lg diff=%.3Le bound=%.3Le\n",
                          label, i, static_cast<double>(got[i]), ref, diff, bound);
             throw std::runtime_error(label);
@@ -111,8 +111,10 @@ void testPointwiseAccuracy() {
         checkBufferUlp((1.25 - a).eval(), ref([](auto x, auto) { return 1.25L - x; }), 2, "s - a");
         checkBufferUlp((a * 3.125).eval(), ref([](auto x, auto) { return x * 3.125L; }), 2, "a * s");
         checkBufferUlp((3.125 * a).eval(), ref([](auto x, auto) { return 3.125L * x; }), 2, "s * a");
-        // Exact IEEE division by non-power-of-two scalar.
-        checkBufferUlp((a / 3.0).eval(), ref([](auto x, auto) { return x / 3.0L; }), 1, "a / s exact");
+        auto quotient = (a / 3.0).eval();
+        for (std::size_t i = 0; i < n; ++i) {
+            check(ulp_distance(quotient[i], T(a[i]) / T(3.0)) == 0, "direct scalar division");
+        }
         checkBufferUlp((3.0 / b).eval(), ref([](auto, auto y) { return 3.0L / y; }), 2, "s / b");
 
         checkBufferUlp((a + b).eval(), ref([](auto x, auto y) { return x + y; }), 2, "a + b");
@@ -203,6 +205,24 @@ void testInPlaceLargeSizes() {
 }
 
 void testSubnormalGuard() {
+    Buffer<double> large(16, 0x1p800);
+    auto scaled = ((large * 0x1p-600) * 0x1p-600).eval();
+    auto staged = ((large * 0x1p-600).eval() * 0x1p-600).eval();
+    check(scaled[0] == 0x1p-400 && scaled[0] == staged[0], "double scale underflow");
+    Buffer<double> huge(16, 0x1p1023), divisor(16, 2.0), quarter(16, 0.25);
+    auto quotient = ((huge / divisor) * 2.0).eval();
+    auto product = (huge * (quarter * 2.0)).eval();
+    check(quotient[0] == huge[0] && quotient[0] == ((huge / divisor).eval() * 2.0).eval()[0],
+          "post-division gain preserves range");
+    check(product[0] == 0x1p1022 && product[0] == (huge * (quarter * 2.0).eval()).eval()[0],
+          "right product gain preserves range");
+    bool rejected = false;
+    try {
+        Buffer<double> bad(16, std::numeric_limits<double>::quiet_NaN());
+        checkBufferAffine(bad, divisor, quarter, 1, 1, 0, "injected NaN");
+    } catch (const std::runtime_error &) { rejected = true; }
+    check(rejected, "affine comparison rejects NaN");
+
     // (x * 1e-25f) * 1e-25f would underflow folded product to 0.0f in float, whereas
     // unfused (1e30f * 1e-25f) * 1e-25f = 1e5f * 1e-25f = 1e-20f!
     Buffer<float> x(16, 1e30f);
@@ -250,6 +270,10 @@ int testGpu() {
         Buffer<float> a{1.f, 2.f, 3.f, 4.f}, b{2.f, 4.f, 6.f, 8.f};
         a.copy_to_device(backend);
         b.copy_to_device(backend);
+        auto divided = (a / 3.0).eval().copy_to_host();
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            check(ulp_distance(divided[i], a[i] / 3.f) <= 1, "GPU scalar division");
+        }
         auto y = (0.7f * a + 0.3f * b).eval();
         check(y.device_dirty() && y.backend() == backend, "GPU pointwise stays on device");
         y.copy_to_host();

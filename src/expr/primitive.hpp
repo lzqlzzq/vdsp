@@ -4,6 +4,7 @@
 #include "vdsp/expr.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -105,31 +106,65 @@ protected:
 template<typename T>
 struct DagNode {
     using Ptr = std::shared_ptr<const DagNode>;
+
+    struct EdgeBlock {
+        EdgeBlock *next = nullptr;
+        std::size_t remaining = 0;
+        Ptr *data = nullptr;
+        virtual ~EdgeBlock() = default;
+    };
+
+    template<std::size_t N>
+    struct FixedEdgeBlock final : EdgeBlock {
+        std::array<Ptr, N> storage{};
+        FixedEdgeBlock() noexcept {
+            this->remaining = N;
+            this->data = storage.data();
+        }
+    };
+
+    DagNode() = default;
+    DagNode(const DagNode &) = delete;
+    DagNode &operator=(const DagNode &) = delete;
+
     virtual const Primitive<T> *primitive() const noexcept { return nullptr; }
     bool is_leaf() const noexcept { return primitive() == nullptr; }
 
-    std::vector<Ptr> inputs;
+    std::span<const Ptr> inputs{};
+    std::unique_ptr<EdgeBlock> edges_;
     bool packed = false;
     const Buffer<T> *borrowedSingle = nullptr;
     const PackedBuffer<T> *borrowedPacked = nullptr;
     std::optional<Buffer<T>> ownedSingle;
     std::optional<PackedBuffer<T>> ownedPacked;
 
-    virtual ~DagNode() {
-        if (inputs.empty()) return;
-        // A child destructor appends its edges to the current drain. Only the
-        // last owner can enter that destructor, even if other threads release
-        // their references concurrently. Never mutate a live shared child.
-        static thread_local std::vector<Ptr> *drain = nullptr;
+    virtual ~DagNode() noexcept {
+        if (!edges_) return;
+        inputs = {};
+        // Link the preallocated edge block into the active thread-local drain
+        // in O(1) without heap allocation. Only the last owner enters a
+        // destructor, even if other threads release references concurrently.
+        static thread_local EdgeBlock *drain = nullptr;
         if (drain) {
-            for (auto &input : inputs) drain->push_back(std::move(input));
+            edges_->next = drain->next;
+            drain->next = edges_.release();
             return;
         }
-        auto work = std::move(inputs);
-        drain = &work;
-        while (!work.empty()) {
-            auto child = std::move(work.back());
-            work.pop_back();
+        EdgeBlock head;
+        head.next = edges_.release();
+        drain = &head;
+        while (head.next) {
+            EdgeBlock *cur = head.next;
+            if (cur->remaining == 0) {
+                head.next = cur->next;
+                delete cur;
+                continue;
+            }
+            Ptr child = std::move(cur->data[--cur->remaining]);
+            if (cur->remaining == 0) {
+                head.next = cur->next;
+                delete cur;
+            }
             child.reset();
         }
         drain = nullptr;
@@ -148,11 +183,15 @@ struct PrimDagNode final : DagNode<T> {
 template<Sample T, bool Packed, typename Prim, typename... Rest>
 BasicExpr<T, Packed> make_prim_node(Prim &&prim, const BasicExpr<T, Packed> &first,
                                     const Rest &...rest) {
+    constexpr std::size_t kArity = 1 + sizeof...(Rest);
     auto node = std::make_shared<PrimDagNode<T, std::remove_cvref_t<Prim>>>(std::forward<Prim>(prim));
+    auto block = std::make_unique<typename DagNode<T>::template FixedEdgeBlock<kArity>>();
+    std::size_t idx = 0;
+    block->storage[idx++] = first.node();
+    ((block->storage[idx++] = rest.node()), ...);
     node->packed = Packed;
-    node->inputs.reserve(1 + sizeof...(rest));
-    node->inputs.push_back(first.node());
-    (node->inputs.push_back(rest.node()), ...);
+    node->inputs = std::span<const typename DagNode<T>::Ptr>(block->storage.data(), kArity);
+    node->edges_ = std::move(block);
     return BasicExpr<T, Packed>(std::move(node));
 }
 

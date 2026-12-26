@@ -418,10 +418,12 @@ void testInvalidArguments() {
           "sf 0 throws");
     check(throwsInvalid([&] { (void)vdsp::biquad::lowpass(signal, cutoff, sf, 0.0, 64).eval(); }),
           "Q 0 throws");
-    check(throwsInvalid([&] {
-              (void)vdsp::biquad::filter(signal, cutoff, sf, Q, 64, static_cast<Type>(7)).eval();
-          }),
-          "invalid type throws");
+    for (int value : {7, 256, 257, -1, -256}) {
+        check(throwsInvalid([&] {
+                  (void)vdsp::biquad::filter(signal, cutoff, sf, Q, 64, static_cast<Type>(value)).eval();
+              }),
+              "invalid type throws");
+    }
     check(throwsInvalid([&] {
               Buffer<T> bad(cutoff);
               bad[3] = static_cast<T>(-1.0);

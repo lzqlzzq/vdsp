@@ -21,8 +21,14 @@ bool packedConsumer() {
     return result.size() == 3 && result.buffer()[2] == static_cast<T>(7);
 }
 
+template<typename B, typename Stage>
+concept PipeInPlaceAssignable = requires(B &b, Stage &&stage) { b |= std::forward<Stage>(stage); };
+
 int main() {
+    auto rates = vdsp::interp::sinc(2.0, 16) | vdsp::interp::sinc(0.5, 16);
+    static_assert(!PipeInPlaceAssignable<vdsp::Buffer<float>, decltype(rates)>);
     vdsp::Buffer<float> signal(9, 1.0f), cutoff(9, 2.0f);
+    if ((signal | rates).eval().size() != signal.size()) return 1;
     auto filtered = (signal | vdsp::fir::lowpass(cutoff, 10, 9, 3)).eval();
     if (filtered.size() != 9 || !std::isfinite(filtered[4])) return 1;
 

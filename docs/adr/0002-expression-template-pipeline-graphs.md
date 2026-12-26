@@ -1,6 +1,6 @@
 # ADR 0002 — Expression-template pipeline graphs
 
-Status: Tier 1: Implemented (Tier 2 Deferred)
+Status — Tier 1 partially implemented. Tier 2 deferred.
 
 ## Constraint
 
@@ -12,15 +12,16 @@ to generate fused machine code for an arbitrary new tree.
 
 ## Tier 1 — Execution graph for AOT and JIT
 
-Build a typed directed acyclic graph. Validate shapes, residency, backend,
-and aliasing before execution. Plan sequence boundaries. Upload common
-varlen indices once per compatible clock domain. Compute the last use of each
-temporary. Alternate two arena buffers in linear chains. Reserve extra
-slots for live branches. Reuse host and device allocations across executions.
+The executor validates a typed DAG and plans sequence boundaries before
+dispatch. It tracks last use and reuses compatible temporary allocations
+within one evaluation. Cross-call allocation reuse and shared uploads of
+common sequence metadata are deferred. Operators prepare metadata per stage.
 
-Submit dependent work to an ordered device queue. Keep buffers and metadata
-alive through one terminal device_sync. On failure, drain outstanding work
-before recycling storage. Keep the existing synchronous API independent.
+The framework retains arguments on an ordered device queue and performs
+one terminal device synchronization. Large [FIR](../operators/fir.md) calls
+can drain earlier between waves. The biquad scan also has internal GPU-to-host
+dependencies. On failure the frame drains before releasing retained storage.
+Standalone synchronous invocation remains available.
 
 Preserve the per-piece cutoff grid and sequence isolation of [FIR](../operators/fir.md).
 

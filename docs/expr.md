@@ -78,10 +78,26 @@ accept an `ArithmeticScalar` on either side.
 | Syntax | Allocation Behavior | Length-Changing Stages (`interp::sinc`) |
 |---|---|---|
 | `expr.eval()` / `expr.eval(backend)` | Allocates fresh output on inferred or asserted backend | Allowed |
-| `expr.eval_into(dst)` / `expr.eval_into(dst, backend)` | Strict zero-reallocation writeback into `dst` (alias-safe) | Allowed if `dst.size() == M` |
-| `y = expr;` | Value assignment; reuses `y` in-place if uniquely owned with matching size and backend, else reallocates | Allowed |
-| `x \|= stage_chain;` | Strict zero-reallocation in-place execution | Rejected at compile time (`!Stage::preserves_length`) |
-| `x += rhs; -= *= /=` | Strict zero-reallocation compound arithmetic | N/A |
+| `expr.eval_into(dst)` / `expr.eval_into(dst, backend)` | Keeps the destination allocation and permits alias-safe temporaries | Allowed if `dst.size() == M` |
+| `y = expr;` | Reuses an eligible direct-write destination or replaces it | Allowed |
+| `x \|= stage_chain;` | Keeps the destination allocation | Rejected at compile time (`!Stage::preserves_length`) |
+| `x += rhs; -= *= /=` | Keeps the destination allocation | N/A |
+
+Explicit CPU evaluation accepts an uploaded signal with a current host copy.
+It produces a host-only result, including for a bare leaf. Strict writeback
+requires a host-only CPU destination or an existing allocation on the selected
+GPU. The length must match. A packed destination must also have exactly the
+planned sequence starts. A flat destination accepts the contiguous samples.
+
+Value assignment reuses only a uniquely owned full allocation with matching
+length and residency when the root can write directly. The root must be an
+operator and its controls must be disjoint from the destination. Overlapping
+live signal inputs must be the exact destination and the root must allow
+input/output aliasing. Otherwise assignment replaces the allocation. Packed
+value assignment can replace starts even when it reuses the sample buffer.
+The executor can allocate plans, metadata and temporary samples on all paths.
+Validation precedes dispatch. A failure after writing starts can leave the
+destination partially updated.
 
 ## Execution and Affine Folding
 
@@ -107,15 +123,21 @@ temporary storage and copies the result to the original allocation.
 - Elementwise arithmetic compiles through the Halide `pointwise` operator
   (`src/pointwise/`, CPU `float32`/`float64` and GPU `float32`, AOT and JIT)
   providing `unary(x, alpha, gamma, op)` and `binary(a, b, alpha, beta, gamma, op)`.
-- Division by a scalar `x / s` executes exact IEEE division (`op = 2`), never
-  multiplying by a precomputed reciprocal.
+- Scalar division `x / s` uses direct floating-point division (`op = 2`).
+  The planner does not precompute a reciprocal. For normal operands and
+  results, allow at most one ULP across supported targets. The CPU test
+  requires zero ULP against sample-precision division by three. IEEE traps
+  and subnormal preservation are not guaranteed on flush-to-zero targets.
 - Linear chains with single consumer (`use_count == 1`), such as `0.7 * a + 0.3 * b`
   or `-x * 2 + 1`, fold into a single `pointwise` dispatch whenever every folded
-  coefficient is zero or remains finite and normal in `T` (`c == 0.0 || std::isnormal(static_cast<T>(c))`).
+  intermediate coefficient is finite and normal in `T` or is an intentional
+  zero. A product of nonzero factors that underflows to zero prevents folding.
+  Exact cancellation is valid. Gains stay on their original side of signal
+  products and divisions.
 - [Pointwise tests](../test/pointwise/pointwise_test.cpp) check individual
   operations and positive affine combinations against a long-double reference
   within two ULP. Signed affine combinations use a magnitude-scaled error
   bound to account for cancellation.
 - On GPU, multi-stage graphs enqueue onto Halide's ordered stream with one
   terminal `device_sync` (draining on error before releasing retained metadata
-  and temporaries).
+  and temporaries). Large [FIR waves](operators/fir.md) can require earlier synchronization.

@@ -31,16 +31,12 @@ void execute_pointwise(Backend backend, Buffer<T> &out, const Buffer<T> &in,
     const auto fn = cache.get("pointwise", backend, 0, [](const Halide::Target &target) {
         return pointwise::compileUnary<T>(target);
     });
-    auto runSlice = [&](Halide::Runtime::Buffer<T> &xBuf, Halide::Runtime::Buffer<T> &yBuf) {
-        runtime::enqueue("pointwise", backend, yBuf, fn, xBuf, alpha, gamma, params.op);
-    };
 #else
     const auto fn = generated::pointwise_unary<T>(backend);
-    auto runSlice = [&](Halide::Runtime::Buffer<T> &xBuf, Halide::Runtime::Buffer<T> &yBuf) {
-        runtime::enqueue("pointwise", backend, yBuf, fn, runtime::raw(xBuf), alpha, gamma,
-                         params.op);
-    };
 #endif
+    auto runSlice = [&](Halide::Runtime::Buffer<T> &xBuf, Halide::Runtime::Buffer<T> &yBuf) {
+        frame.enqueue("pointwise", yBuf, fn, xBuf, alpha, gamma, params.op);
+    };
 
     if (backend == Backend::Cpu && n > 4096 && (n % 4096) != 0) {
         const std::int32_t full = (n / 4096) * 4096;
@@ -63,7 +59,6 @@ void execute_pointwise(Backend backend, Buffer<T> &out, const Buffer<T> &in,
     } else {
         outHalide.set_host_dirty(false);
         outHalide.set_device_dirty(true);
-        frame.record_output(outHalide);
     }
     if (allocateOut) {
         out = BufferStorage::adopt_halide(std::move(outHalide));
@@ -91,18 +86,13 @@ void execute_pointwise(Backend backend, Buffer<T> &out, const Buffer<T> &a,
     const auto fn = cache.get("pointwise", backend, 1, [](const Halide::Target &target) {
         return pointwise::compileBinary<T>(target);
     });
-    auto runSlice = [&](Halide::Runtime::Buffer<T> &aBuf, Halide::Runtime::Buffer<T> &bBuf,
-                        Halide::Runtime::Buffer<T> &yBuf) {
-        runtime::enqueue("pointwise", backend, yBuf, fn, aBuf, bBuf, alpha, beta, gamma, params.op);
-    };
 #else
     const auto fn = generated::pointwise_binary<T>(backend);
+#endif
     auto runSlice = [&](Halide::Runtime::Buffer<T> &aBuf, Halide::Runtime::Buffer<T> &bBuf,
                         Halide::Runtime::Buffer<T> &yBuf) {
-        runtime::enqueue("pointwise", backend, yBuf, fn, runtime::raw(aBuf), runtime::raw(bBuf),
-                         alpha, beta, gamma, params.op);
+        frame.enqueue("pointwise", yBuf, fn, aBuf, runtime::raw(bBuf), alpha, beta, gamma, params.op);
     };
-#endif
 
     if (backend == Backend::Cpu && n > 4096 && (n % 4096) != 0) {
         const std::int32_t full = (n / 4096) * 4096;
@@ -129,7 +119,6 @@ void execute_pointwise(Backend backend, Buffer<T> &out, const Buffer<T> &a,
     } else {
         outHalide.set_host_dirty(false);
         outHalide.set_device_dirty(true);
-        frame.record_output(outHalide);
     }
     if (allocateOut) {
         out = BufferStorage::adopt_halide(std::move(outHalide));
@@ -141,8 +130,27 @@ void execute_pointwise(Backend backend, Buffer<T> &out, const Buffer<T> &a,
 static constexpr char kPointwiseTag = 0;
 
 template<Sample T>
-bool is_safe_coeff(double c) noexcept {
-    return std::isfinite(c) && (c == 0.0 || std::isnormal(static_cast<T>(c)));
+bool safe_mul(double a, double b, double &out) noexcept {
+    if (!std::isfinite(a) || !std::isfinite(b)) return false;
+    if (a == 0.0 || b == 0.0) {
+        out = 0.0;
+        return true;
+    }
+    out = a * b;
+    return std::isfinite(out) && out != 0.0 && std::isnormal(static_cast<T>(out));
+}
+
+template<Sample T>
+bool safe_add(double a, double b, double &out) noexcept {
+    if (!std::isfinite(a) || !std::isfinite(b)) return false;
+    out = a + b;
+    return out == 0.0 ? a == -b : std::isnormal(static_cast<T>(out));
+}
+
+template<Sample T>
+bool safe_bias(double bias, double scale, double offset, double &out) noexcept {
+    double product;
+    return safe_mul<T>(scale, offset, product) && safe_add<T>(bias, product, out);
 }
 
 template<Sample T>
@@ -202,30 +210,27 @@ public:
 
     std::optional<FoldResult<T>> try_fold(std::span<const std::size_t> inputs,
                                          std::span<const PlanNodeView<T>> nodes) const override {
+        if (params.op != 0) return std::nullopt;
         auto p = params;
         std::size_t edges[] = {inputs[0], inputs[1]};
         bool changed = false;
         for (std::size_t side = 0; side < 2; ++side) {
-            // Never turn a denominator scale into a reciprocal multiplication.
-            if (p.op == 2 && side == 1) break;
             const auto &child = nodes[inputs[side]];
             if (!this->foldable(child) || child.inputs.size() != 1) continue;
             const auto &u = static_cast<const PointwiseUnaryPrimitive<T> *>(child.primitive)->params;
-            if (u.op != 0 || (p.op != 0 && u.gamma != 0.0)) continue;
-
-            // Linear combinations have a scale per operand. Products and
-            // quotients have a single output scale and no bias.
-            auto &scale = (p.op == 0 && side == 1) ? p.beta : p.alpha;
-            const double alpha = scale * u.alpha;
-            const double gamma = p.op == 0 ? p.gamma + scale * u.gamma : 0.0;
-            if (!is_safe_coeff<T>(alpha) || !is_safe_coeff<T>(gamma)) continue;
+            if (u.op != 0) continue;
+            auto &scale = side == 1 ? p.beta : p.alpha;
+            double alpha, gamma;
+            if (!safe_mul<T>(scale, u.alpha, alpha) ||
+                !safe_bias<T>(p.gamma, scale, u.gamma, gamma)) continue;
             scale = alpha;
             p.gamma = gamma;
             edges[side] = child.inputs[0];
             changed = true;
         }
-        if (p.op == 0 && edges[0] == edges[1] && is_safe_coeff<T>(p.alpha + p.beta)) {
-            PointwiseUnaryParams u{p.alpha + p.beta, p.gamma, 0};
+        double sum;
+        if (edges[0] == edges[1] && safe_add<T>(p.alpha, p.beta, sum)) {
+            PointwiseUnaryParams u{sum, p.gamma, 0};
             return FoldResult<T>{std::make_unique<PointwiseUnaryPrimitive<T>>(u), {edges[0]}};
         }
         if (!changed) return std::nullopt;
@@ -248,19 +253,16 @@ std::optional<FoldResult<T>> PointwiseUnaryPrimitive<T>::try_fold(
     if (child.inputs.size() == 1) {
         const auto &u = static_cast<const PointwiseUnaryPrimitive *>(child.primitive)->params;
         if (u.op != 0) return std::nullopt;
-        PointwiseUnaryParams p{params.alpha * u.alpha, params.alpha * u.gamma + params.gamma, 0};
-        if (!is_safe_coeff<T>(p.alpha) || !is_safe_coeff<T>(p.gamma)) return std::nullopt;
+        PointwiseUnaryParams p{};
+        if (!safe_mul<T>(params.alpha, u.alpha, p.alpha) ||
+            !safe_bias<T>(params.gamma, params.alpha, u.gamma, p.gamma)) return std::nullopt;
         return FoldResult<T>{std::make_unique<PointwiseUnaryPrimitive>(p), {child.inputs[0]}};
     }
 
     auto p = static_cast<const PointwiseBinaryPrimitive<T> *>(child.primitive)->params;
-    if (p.op != 0 && params.gamma != 0.0) return std::nullopt;
-    p.alpha *= params.alpha;
-    if (p.op == 0) {
-        p.beta *= params.alpha;
-        p.gamma = params.alpha * p.gamma + params.gamma;
-    }
-    if (!is_safe_coeff<T>(p.alpha) || !is_safe_coeff<T>(p.beta) || !is_safe_coeff<T>(p.gamma)) {
+    if (p.op != 0 || !safe_mul<T>(params.alpha, p.alpha, p.alpha) ||
+        !safe_mul<T>(params.alpha, p.beta, p.beta) ||
+        !safe_bias<T>(params.gamma, params.alpha, p.gamma, p.gamma)) {
         return std::nullopt;
     }
     return FoldResult<T>{std::make_unique<PointwiseBinaryPrimitive<T>>(p),

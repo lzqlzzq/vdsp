@@ -24,7 +24,8 @@ template<typename T>
 concept Sample = std::same_as<T, float> || std::same_as<T, double>;
 
 template<typename S>
-concept ArithmeticScalar = std::is_arithmetic_v<S> && !std::same_as<S, bool>;
+concept ArithmeticScalar = std::is_arithmetic_v<std::remove_cv_t<S>> &&
+                           !std::same_as<std::remove_cv_t<S>, bool>;
 
 template<typename T, bool Packed>
 class BasicExpr;
@@ -35,7 +36,15 @@ using Expr = BasicExpr<T, false>;
 template<Sample T>
 using PackedExpr = BasicExpr<T, true>;
 
+template<BufferElement T> class Buffer;
+template<BufferElement T> class PackedBuffer;
+
 namespace detail {
+template<Sample T>
+void apply_scalar_inplace(Buffer<T> &dst, double value, std::uint8_t op);
+template<Sample T>
+void apply_packed_scalar_inplace(PackedBuffer<T> &dst, double value, std::uint8_t op);
+
 struct StageTag {};
 struct BufferStorage;
 void release_storage(BufferStorage *p) noexcept;
@@ -80,10 +89,26 @@ public:
     Buffer &operator|=(Stage &&stage);
 
     // Explicit in-place compound arithmetic (zero reallocation).
-    template<ArithmeticScalar S> Buffer &operator+=(S s) requires Sample<T>;
-    template<ArithmeticScalar S> Buffer &operator-=(S s) requires Sample<T>;
-    template<ArithmeticScalar S> Buffer &operator*=(S s) requires Sample<T>;
-    template<ArithmeticScalar S> Buffer &operator/=(S s) requires Sample<T>;
+    template<ArithmeticScalar S>
+    Buffer &operator+=(S s) requires Sample<T> {
+        detail::apply_scalar_inplace(*this, static_cast<double>(s), 0);
+        return *this;
+    }
+    template<ArithmeticScalar S>
+    Buffer &operator-=(S s) requires Sample<T> {
+        detail::apply_scalar_inplace(*this, static_cast<double>(s), 1);
+        return *this;
+    }
+    template<ArithmeticScalar S>
+    Buffer &operator*=(S s) requires Sample<T> {
+        detail::apply_scalar_inplace(*this, static_cast<double>(s), 2);
+        return *this;
+    }
+    template<ArithmeticScalar S>
+    Buffer &operator/=(S s) requires Sample<T> {
+        detail::apply_scalar_inplace(*this, static_cast<double>(s), 3);
+        return *this;
+    }
 
     Buffer &operator+=(const Buffer &rhs) requires Sample<T>;
     Buffer &operator-=(const Buffer &rhs) requires Sample<T>;
@@ -115,12 +140,14 @@ public:
 
     Backend backend() const;
     bool has_device_allocation() const noexcept;
-    bool host_dirty() const noexcept;
-    bool device_dirty() const noexcept;
-    void set_host_dirty(bool dirty = true) noexcept;
+    bool host_dirty() const;
+    bool device_dirty() const;
+    void set_host_dirty(bool dirty = true);
 
-    Buffer &copy_to_device(Backend backend);
-    Buffer &copy_to_host();
+    Buffer &copy_to_device(Backend backend) &;
+    Buffer copy_to_device(Backend backend) &&;
+    Buffer &copy_to_host() &;
+    Buffer copy_to_host() &&;
     void device_free();
 
     detail::BufferStorage *storage() const noexcept { return storage_.get(); }
@@ -159,7 +186,12 @@ public:
     PackedBuffer(const PackedBuffer &) = default;
     PackedBuffer &operator=(const PackedBuffer &) = default;
     PackedBuffer(PackedBuffer &&) noexcept = default;
-    PackedBuffer &operator=(PackedBuffer &&) noexcept = default;
+    PackedBuffer &operator=(PackedBuffer &&other) noexcept {
+        if (this == &other) return *this;
+        buffer_ = std::move(other.buffer_);
+        indices_ = std::move(other.indices_);
+        return *this;
+    }
 
     // Value assignment from packed lazy expression.
     PackedBuffer &operator=(const BasicExpr<T, true> &expr) requires Sample<T>;
@@ -171,10 +203,26 @@ public:
     PackedBuffer &operator|=(Stage &&stage);
 
     // Explicit in-place compound arithmetic (zero reallocation; validates matching indices).
-    template<ArithmeticScalar S> PackedBuffer &operator+=(S s) requires Sample<T>;
-    template<ArithmeticScalar S> PackedBuffer &operator-=(S s) requires Sample<T>;
-    template<ArithmeticScalar S> PackedBuffer &operator*=(S s) requires Sample<T>;
-    template<ArithmeticScalar S> PackedBuffer &operator/=(S s) requires Sample<T>;
+    template<ArithmeticScalar S>
+    PackedBuffer &operator+=(S s) requires Sample<T> {
+        detail::apply_packed_scalar_inplace(*this, static_cast<double>(s), 0);
+        return *this;
+    }
+    template<ArithmeticScalar S>
+    PackedBuffer &operator-=(S s) requires Sample<T> {
+        detail::apply_packed_scalar_inplace(*this, static_cast<double>(s), 1);
+        return *this;
+    }
+    template<ArithmeticScalar S>
+    PackedBuffer &operator*=(S s) requires Sample<T> {
+        detail::apply_packed_scalar_inplace(*this, static_cast<double>(s), 2);
+        return *this;
+    }
+    template<ArithmeticScalar S>
+    PackedBuffer &operator/=(S s) requires Sample<T> {
+        detail::apply_packed_scalar_inplace(*this, static_cast<double>(s), 3);
+        return *this;
+    }
 
     PackedBuffer &operator+=(const PackedBuffer &rhs) requires Sample<T>;
     PackedBuffer &operator-=(const PackedBuffer &rhs) requires Sample<T>;
@@ -191,32 +239,53 @@ public:
     std::vector<Buffer<T>> unpack(bool inplace = false) const &;
     std::vector<Buffer<T>> unpack(bool inplace = false) &&;
 
-    Buffer<T> &buffer() noexcept { return buffer_; }
-    const Buffer<T> &buffer() const noexcept { return buffer_; }
-    const std::vector<std::size_t> &indices() const noexcept { return indices_; }
+    Buffer<T> &buffer() & noexcept { return buffer_; }
+    const Buffer<T> &buffer() const & noexcept { return buffer_; }
+    Buffer<T> buffer() && noexcept { return std::move(buffer_); }
+    Buffer<T> buffer() const && { return buffer_; }
+    const std::vector<std::size_t> &indices() const & noexcept { return indices_; }
+    std::vector<std::size_t> indices() && noexcept { return std::move(indices_); }
+    std::vector<std::size_t> indices() const && { return indices_; }
 
     std::size_t size() const noexcept { return buffer_.size(); }
     std::size_t num_sequences() const noexcept { return indices_.size(); }
     std::size_t sequence_length(std::size_t seq) const;
 
     Backend backend() const { return buffer_.backend(); }
-    PackedBuffer &copy_to_device(Backend backend) { buffer_.copy_to_device(backend); return *this; }
-    PackedBuffer &copy_to_host() { buffer_.copy_to_host(); return *this; }
+    PackedBuffer &copy_to_device(Backend backend) & { buffer_.copy_to_device(backend); return *this; }
+    PackedBuffer copy_to_device(Backend backend) && {
+        buffer_.copy_to_device(backend);
+        return std::move(*this);
+    }
+    PackedBuffer copy_to_host() && {
+        buffer_.copy_to_host();
+        return std::move(*this);
+    }
+    PackedBuffer &copy_to_host() & { buffer_.copy_to_host(); return *this; }
 
     template<std::size_t I>
+        requires (I < 2)
     decltype(auto) get() & noexcept {
         if constexpr (I == 0) return (buffer_);
         else return std::as_const(indices_);
     }
     template<std::size_t I>
+        requires (I < 2)
     decltype(auto) get() const & noexcept {
         if constexpr (I == 0) return (buffer_);
         else return (indices_);
     }
     template<std::size_t I>
+        requires (I < 2)
     decltype(auto) get() && noexcept {
         if constexpr (I == 0) return std::move(buffer_);
         else return std::move(indices_);
+    }
+    template<std::size_t I>
+        requires (I < 2)
+    auto get() const && {
+        if constexpr (I == 0) return buffer_;
+        else return indices_;
     }
 
 private:

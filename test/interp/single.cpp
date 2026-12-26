@@ -522,8 +522,10 @@ void testErrors() {
     expectInvalid("taps=0 rejected", [&] { (void)vdsp::interp::sinc(x, r, 0).eval(); });
     expectInvalid("taps=1 rejected", [&] { (void)vdsp::interp::sinc(x, r, 1).eval(); });
     expectInvalid("taps>16384 rejected", [&] { (void)vdsp::interp::sinc(x, r, 16385).eval(); });
-    expectInvalid("invalid padding rejected",
-                  [&] { (void)vdsp::interp::sinc(x, r, 16, static_cast<Padding>(99)).eval(); });
+    for (int value : {99, 256, 257, -1, -256}) {
+        expectInvalid("invalid padding rejected",
+                      [&] { (void)vdsp::interp::sinc(x, r, 16, static_cast<Padding>(value)).eval(); });
+    }
     expectInvalid("mismatched x/ratios length rejected", [&] {
         Buffer<T> rShort(16, static_cast<T>(1.0));
         (void)vdsp::interp::sinc(x, rShort, 16).eval();
