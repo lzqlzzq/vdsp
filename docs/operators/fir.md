@@ -56,7 +56,16 @@ every supplied cutoff buffer is constant over the entire input.
   `fcHigh = clamp(FHigh, max(fcLow * (1 + 1e-6), sf * 2e-9), sf * 0.5 * (1 - 1e-6))`.
 
 Normalize to `w = 2 fc / sf`. Share equal rows within each wave, limiting the
-coefficient table to 16 MiB per wave.
+coefficient table to 16 MiB per wave. A packed plan has three fields per
+sample. Split waves at or before `floor(INT32_MAX / 3) = 715827882` samples
+so the plan extent product fits in signed 32 bits. A split inside a piece
+preserves the mean of the entire piece.
+
+On GPU, count the bytes of coefficient tables and plans retained by this FIR
+stage. Once the total reaches 64 MiB, synchronize and release completed work
+before preparing another wave. The last wave can exceed the threshold by
+its own metadata size. A single wave requires no intermediate synchronization.
+This limit excludes signal storage and device copies of the metadata.
 
 ## Half-kernel design and convolution
 

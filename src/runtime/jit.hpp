@@ -6,6 +6,29 @@
 namespace vdsp::runtime {
 Halide::Target target_for(Backend backend);
 
+struct JitContextSlot : Halide::JITUserContext {
+    ErrorContext error;
+
+    JitContextSlot() {
+        handlers.custom_error = [](Halide::JITUserContext *ctx, const char *message) {
+            static_cast<JitContextSlot *>(ctx)->error.record(message);
+        };
+    }
+};
+
+template<typename T, typename... Args>
+void enqueue_with_context(JitContextSlot &slot, const char *op, Backend backend,
+                          Halide::Runtime::Buffer<T> &out, const Halide::Callable &fn,
+                          Args &&...args) {
+    try {
+        const int status = fn(static_cast<Halide::JITUserContext *>(&slot),
+                              std::forward<Args>(args)..., out.raw_buffer());
+        if (status) fail(op, backend, "JIT execution", std::to_string(status) + ": " + slot.error.description());
+    } catch (const Halide::Error &error) {
+        fail(op, backend, "JIT execution", error.what());
+    }
+}
+
 // Each operator owns a cache. Backend is always part of the key, not caller convention.
 template<typename Key>
 class JitCache {

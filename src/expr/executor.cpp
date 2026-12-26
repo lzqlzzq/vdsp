@@ -53,7 +53,7 @@ LeafKey resolve_leaf(const DagNode<T> &node) {
 template<Sample T>
 ClockDomain validate_leaf(LeafKey key, std::optional<Backend> &backend, bool enforceBackend) {
     if (!key.storage) invalid("expr", "cannot evaluate an expression referencing a moved-from buffer");
-    const auto &raw = *key.storage->halide.raw_buffer();
+    const auto raw = key.storage->descriptor();
     ClockDomain domain;
     domain.length = require_1d_buffer("expr", "input", raw, halide_type_of<T>());
     if (enforceBackend) {
@@ -270,15 +270,15 @@ auto with_plan(const BasicExpr<T, Packed> &expr, std::optional<Backend> backend,
 template<Sample T>
 void validate_dst(Backend backend, const Buffer<T> &dst, std::int32_t expectedLen) {
     if (!dst.storage()) invalid("expr", "cannot evaluate into a moved-from buffer");
-    const auto *raw = dst.storage()->halide.raw_buffer();
-    const auto len = require_1d_buffer("expr", "dst", *raw, halide_type_of<T>());
+    const auto raw = dst.storage()->descriptor();
+    const auto len = require_1d_buffer("expr", "dst", raw, halide_type_of<T>());
     if (len != expectedLen) invalid("expr", "destination buffer length mismatch");
     if (backend == Backend::Cpu) {
-        if (raw->device || raw->device_dirty() || !raw->host) {
+        if (raw.device || raw.device_dirty() || !raw.host) {
             invalid("expr", "CPU destination buffer must be host-resident without device allocation");
         }
     } else {
-        if (!raw->device || raw->device_interface != device_interface(backend)) {
+        if (!raw.device || raw.device_interface != device_interface(backend)) {
             invalid("expr", "GPU destination buffer must already be allocated on the active backend");
         }
     }
@@ -287,23 +287,15 @@ void validate_dst(Backend backend, const Buffer<T> &dst, std::int32_t expectedLe
 template<Sample T>
 void enqueue_buffer_copy(Backend backend, const Buffer<T> &src, Buffer<T> &dst,
                          ExecutionFrame &frame) {
-    auto *dstRaw = dst.storage()->halide.raw_buffer();
-    const auto *srcRaw = src.storage()->halide.raw_buffer();
     if (backend == Backend::Cpu) {
         std::memmove(dst.data(), src.data(), src.size() * sizeof(T));
-        dstRaw->set_device_dirty(false);
-        dstRaw->set_host_dirty(true);
+        dst.storage()->mark_written(false);
         return;
     }
-    const auto *device = device_interface(backend);
-    runtime::invoke_device("expr", backend, [&](void *ctx) {
-        return device->buffer_copy(ctx, const_cast<halide_buffer_t *>(srcRaw), device, dstRaw);
-    });
-    dstRaw->set_host_dirty(false);
-    dstRaw->set_device_dirty(true);
-    frame.retain(src.storage()->halide);
-    frame.record_output(dst.storage()->halide);
-    dst.storage()->sync_root_device();
+    auto &out = dst.storage()->halide;
+    out.set_host_dirty(false);
+    frame.copy("expr", out, src.storage()->halide, src.storage()->descriptor());
+    dst.storage()->mark_written(true);
 }
 
 template<Sample T>
@@ -337,7 +329,12 @@ Buffer<T> execute_plan(const SingleStagePlan<T> &plan, Buffer<T> *dst = nullptr)
     ExecutionFrame frame(plan.backend);
     auto first = BufferStorage::wrap_borrowed<T>(plan.leaves[0].storage);
     if (!plan.primitive) {
-        if (!dst) return Buffer<T>(first);
+        if (!dst) {
+            temp = Buffer<T>(first.size());
+            enqueue_buffer_copy(plan.backend, first, temp, frame);
+            frame.sync("expr", temp.storage()->halide.raw_buffer());
+            return temp;
+        }
         if (dst->storage() != first.storage()) {
             if (plan.backend != Backend::Cpu && buffers_alias(first.storage(), dst->storage())) {
                 temp = first;
@@ -483,14 +480,14 @@ Dst &evaluate_into(const BasicExpr<T, Packed> &expr, Dst &dst, std::optional<Bac
 }
 
 template<Sample T>
-bool can_reuse_for_assign(const auto &plan, const Buffer<T> &dst) noexcept {
+bool can_reuse_for_assign(const auto &plan, const Buffer<T> &dst) {
     if (!dst.storage() || !dst.storage()->is_uniquely_owned()) return false;
     if (static_cast<std::int32_t>(dst.size()) != plan.output().outLen) return false;
-    const auto *raw = dst.storage()->halide.raw_buffer();
+    const auto raw = dst.storage()->descriptor();
     if (plan.backend == Backend::Cpu) {
-        if (raw->device || raw->device_dirty() || !raw->host) return false;
+        if (raw.device || raw.device_dirty() || !raw.host) return false;
     } else {
-        if (!raw->device || raw->device_interface != device_interface(plan.backend)) return false;
+        if (!raw.device || raw.device_interface != device_interface(plan.backend)) return false;
     }
     return can_write_root_directly(plan, dst.storage());
 }
@@ -534,6 +531,32 @@ PackedBuffer<T> &assign_packed(const PackedExpr<T> &expr, PackedBuffer<T> &dst) 
     });
     return dst;
 }
+
+template<typename B>
+void apply_scalar(B &dst, double value, std::uint8_t op) {
+    switch (op) {
+    case 0: (dst + value).eval_into(dst); break;
+    case 1: (dst - value).eval_into(dst); break;
+    case 2: (dst * value).eval_into(dst); break;
+    case 3: (dst / value).eval_into(dst); break;
+    default: invalid("expr", "unknown scalar operation");
+    }
+}
+
+template<Sample T>
+void apply_scalar_inplace(Buffer<T> &dst, double value, std::uint8_t op) {
+    apply_scalar(dst, value, op);
+}
+
+template<Sample T>
+void apply_packed_scalar_inplace(PackedBuffer<T> &dst, double value, std::uint8_t op) {
+    apply_scalar(dst, value, op);
+}
+
+template void apply_scalar_inplace(Buffer<float> &, double, std::uint8_t);
+template void apply_scalar_inplace(Buffer<double> &, double, std::uint8_t);
+template void apply_packed_scalar_inplace(PackedBuffer<float> &, double, std::uint8_t);
+template void apply_packed_scalar_inplace(PackedBuffer<double> &, double, std::uint8_t);
 
 template Buffer<float> &assign_single(const Expr<float> &, Buffer<float> &);
 template Buffer<double> &assign_single(const Expr<double> &, Buffer<double> &);

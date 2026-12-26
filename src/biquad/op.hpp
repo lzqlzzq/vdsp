@@ -13,7 +13,7 @@ struct BiquadParams {
     double sf = 0.0;
     double Q = 0.0;
     std::size_t chunkSize = 0;
-    std::uint8_t type = 0;
+    int type = 0;
 };
 
 struct BiquadOp {

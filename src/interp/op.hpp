@@ -13,7 +13,7 @@ struct InterpSincParams {
     double ratio = 0.0;
     const BufferStorage *ratios = nullptr;
     std::size_t taps = 0;
-    std::uint8_t padding = 0;
+    int padding = 0;
     bool hasRatioBuffer = false;
     std::span<const std::size_t> outIndices{};
     std::int32_t outLen = 0;

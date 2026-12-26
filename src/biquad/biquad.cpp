@@ -95,7 +95,7 @@ void preparePieces(Prepared &p, std::span<const std::size_t> indices) {
     p.crossPiece.set_host_dirty();
 }
 
-void validateDesign(double sf, double Q, std::size_t chunkSize, std::uint8_t typeRaw) {
+void validateDesign(double sf, double Q, std::size_t chunkSize, int typeRaw) {
     if (!std::isfinite(sf) || sf <= 0.0) {
         throw std::invalid_argument("vdsp::biquad: sf (sample rate) must be finite and positive");
     }
@@ -108,7 +108,7 @@ void validateDesign(double sf, double Q, std::size_t chunkSize, std::uint8_t typ
     if (chunkSize > static_cast<std::size_t>(std::numeric_limits<int32_t>::max() - 1)) {
         throw std::invalid_argument("vdsp::biquad: chunkSize is too large");
     }
-    if (typeRaw > 1) {
+    if (typeRaw < 0 || typeRaw > 1) {
         throw std::invalid_argument("vdsp::biquad: unknown biquad::Type");
     }
 }
@@ -153,7 +153,7 @@ Halide::Callable compile(bool varlen, bool gather, const Halide::Target &target)
 #endif
 
 template<Sample T>
-void enqueue_biquad(Prepared &p, const Buffer<T> &x, const Buffer<T> &cutOff, Buffer<T> &out,
+void enqueue_biquad(Prepared &p, const Buffer<T> &x, Buffer<T> &cutOff, Buffer<T> &out,
                     bool varlen, bool gather, Backend backend, ExecutionFrame &frame) {
 #if VDSP_USE_JIT
     static runtime::JitCache<std::pair<bool, bool>> cache;
@@ -166,38 +166,22 @@ void enqueue_biquad(Prepared &p, const Buffer<T> &x, const Buffer<T> &cutOff, Bu
                                                                : compile<float, float>(varlen, gather, target);
                         });
     if (!varlen) {
-        runtime::enqueue("biquad", backend, out, fn, x, cutOff, p.start, p.len, p.reset, p.sf, p.Q,
-                         p.chunkSize, p.divider.magic, p.divider.shift, p.numChunks,
-                         static_cast<int32_t>(p.type));
-    } else {
-        runtime::enqueue("biquad", backend, out, fn, x, cutOff, p.start, p.len, p.reset,
-                         p.crossIndex, p.pieceStart, p.pieceLen, p.crossChunk, p.crossLastPiece,
-                         p.crossPiece, p.sf, p.Q, p.chunkSize, p.divider.magic, p.divider.shift,
-                         p.numChunks, p.numCross, p.numPieces, static_cast<int32_t>(p.type));
+        frame.enqueue("biquad", out, fn, x, frame.metadata(cutOff), frame.metadata(p.start),
+                      frame.metadata(p.len), frame.metadata(p.reset), p.sf, p.Q, p.chunkSize,
+                      p.divider.magic, p.divider.shift, p.numChunks, static_cast<int32_t>(p.type));
+        return;
     }
 #else
     auto fn = varlen ? generated::biquad_varlen(backend, x.type())
                      : (gather ? generated::biquad_gather(backend, x.type())
                                : generated::biquad_direct(backend, x.type()));
-    using runtime::raw;
-    runtime::enqueue("biquad", backend, out, fn, raw(x), raw(cutOff), raw(p.start), raw(p.len),
-                     raw(p.reset), raw(p.crossIndex), raw(p.pieceStart), raw(p.pieceLen),
-                     raw(p.crossChunk), raw(p.crossLastPiece), raw(p.crossPiece), p.sf, p.Q,
-                     p.chunkSize, p.divider.magic, p.divider.shift, p.numChunks, p.numCross,
-                     p.numPieces, static_cast<int32_t>(p.type));
 #endif
-    frame.retain(p.start);
-    frame.retain(p.len);
-    frame.retain(p.reset);
-    if (varlen) {
-        frame.retain(p.crossIndex);
-        frame.retain(p.pieceStart);
-        frame.retain(p.pieceLen);
-        frame.retain(p.crossChunk);
-        frame.retain(p.crossLastPiece);
-        frame.retain(p.crossPiece);
-    }
-    frame.record_output(out);
+    frame.enqueue("biquad", out, fn, x, frame.metadata(cutOff), frame.metadata(p.start),
+                  frame.metadata(p.len), frame.metadata(p.reset), frame.metadata(p.crossIndex),
+                  frame.metadata(p.pieceStart), frame.metadata(p.pieceLen), frame.metadata(p.crossChunk),
+                  frame.metadata(p.crossLastPiece), frame.metadata(p.crossPiece), p.sf, p.Q,
+                  p.chunkSize, p.divider.magic, p.divider.shift, p.numChunks, p.numCross,
+                  p.numPieces, static_cast<int32_t>(p.type));
 }
 
 template<Sample T>
@@ -223,7 +207,6 @@ void execute_biquad(Backend backend, vdsp::Buffer<T> &out, const vdsp::Buffer<T>
             } else {
                 outHalide.set_host_dirty(false);
                 outHalide.set_device_dirty(true);
-                frame.record_output(outHalide);
             }
             out = BufferStorage::adopt_halide(std::move(outHalide));
         } else {
@@ -235,7 +218,6 @@ void execute_biquad(Backend backend, vdsp::Buffer<T> &out, const vdsp::Buffer<T>
             } else {
                 outHalide.set_host_dirty(false);
                 outHalide.set_device_dirty(true);
-                frame.record_output(outHalide);
             }
             out = BufferStorage::adopt_halide(std::move(outHalide));
         }
@@ -248,7 +230,6 @@ void execute_biquad(Backend backend, vdsp::Buffer<T> &out, const vdsp::Buffer<T>
         } else {
             outHalide.set_host_dirty(false);
             outHalide.set_device_dirty(true);
-            frame.record_output(outHalide);
         }
         out.storage()->update_from(outHalide);
     }
@@ -272,11 +253,12 @@ void BiquadOp::validate(Backend backend, std::int32_t total,
         throw std::invalid_argument("vdsp::biquad: padded output exceeds int32 index space");
     }
     if (!params.cutOff) invalid("biquad", "missing cutOff buffer");
-    if (require_1d_buffer("biquad", "cutOff", *params.cutOff->halide.raw_buffer(),
+    const auto raw = params.cutOff->descriptor();
+    if (require_1d_buffer("biquad", "cutOff", raw,
                           halide_type_of<T>()) != total) {
         throw std::invalid_argument("vdsp::biquad: cutOff must have the same length as x");
     }
-    runtime::require_host("biquad", "cutOff (FP64 island)", *params.cutOff->halide.raw_buffer());
+    runtime::require_host("biquad", "cutOff (FP64 island)", raw);
     const auto *cutData = reinterpret_cast<const T *>(params.cutOff->halide.data());
     if (invalidCutOffCount(cutData, total) != 0) {
         throw std::invalid_argument(
@@ -315,7 +297,7 @@ private:
     const Type type_;
 
     BiquadParams params() const noexcept {
-        return {cutOff_.storage(), sf_, Q_, chunkSize_, static_cast<std::uint8_t>(type_)};
+        return {cutOff_.storage(), sf_, Q_, chunkSize_, static_cast<int>(type_)};
     }
 
     void eval_single(Backend backend, SignalBuffers<T> inputs, const NodePlan &,

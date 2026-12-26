@@ -39,8 +39,8 @@ constexpr const char *kPackedOp = "interp::sinc";
 constexpr const char *kOutLenOp = "interp::calc_output_length";
 constexpr const char *kInLenOp = "interp::calc_input_length";
 
-int32_t validatePadding(const char *op, std::uint8_t padding) {
-    if (padding > 3) invalid(op, "invalid padding mode");
+int32_t validatePadding(const char *op, int padding) {
+    if (padding < 0 || padding > 3) invalid(op, "invalid padding mode");
     return static_cast<int32_t>(padding);
 }
 
@@ -54,8 +54,9 @@ int32_t validateTaps(const char *op, std::size_t taps) {
 template<typename T>
 int32_t requireHostRatios(const char *op, const BufferStorage *ratios) {
     if (!ratios) invalid(op, "missing ratios buffer");
-    const int32_t n = require_1d_buffer(op, "ratios", *ratios->halide.raw_buffer(), halide_type_of<T>());
-    runtime::require_host(op, "ratios", *ratios->halide.raw_buffer());
+    const auto raw = ratios->descriptor();
+    const int32_t n = require_1d_buffer(op, "ratios", raw, halide_type_of<T>());
+    runtime::require_host(op, "ratios", raw);
     return n;
 }
 
@@ -301,39 +302,23 @@ void enqueue_interp(vdsp::Buffer<T> &out, const vdsp::Buffer<T> &x, int32_t taps
     const bool allocateOut = (out.storage() == nullptr);
     Buffer<T> outHalide = allocateOut ? Buffer<T>(count) : out.storage()->template to_typed<T>();
 
-    const auto invokeKernel = [&](Buffer<T> &weights, auto... args) {
-        const auto call = [&](auto... metadata) {
-#if VDSP_USE_JIT
-            runtime::enqueue(op, backend, outHalide, fn, xHalide, weights, padMode, args...,
-                             metadata...);
-#else
-            runtime::enqueue(op, backend, outHalide, fn, runtime::raw(xHalide),
-                             runtime::raw(weights), padMode, args..., metadata...);
-#endif
+    const auto invokeKernel = [&](Buffer<T> &weights, auto &&...args) {
+        const auto call = [&](auto &&...metadata) {
+            frame.enqueue(op, outHalide, fn, xHalide, frame.metadata(weights), padMode,
+                          std::forward<decltype(args)>(args)...,
+                          std::forward<decltype(metadata)>(metadata)...);
         };
         if constexpr (Varlen) {
             auto starts = makeArgBuffer(grid.seqStart, backend);
             auto lengths = makeArgBuffer(grid.seqLen, backend);
             auto ids = makeArgBuffer(grid.seqId, backend);
             if constexpr (Kind == Mode::Farrow) {
-#if VDSP_USE_JIT
-                call(starts, lengths, ids);
-#else
-                call(runtime::raw(starts), runtime::raw(lengths), runtime::raw(ids));
-#endif
+                call(frame.metadata(starts), frame.metadata(lengths), frame.metadata(ids));
             } else {
                 auto offsets = makeArgBuffer(grid.outStart, backend);
-#if VDSP_USE_JIT
-                call(starts, lengths, ids, offsets);
-#else
-                call(runtime::raw(starts), runtime::raw(lengths), runtime::raw(ids),
-                     runtime::raw(offsets));
-#endif
-                frame.retain(offsets);
+                call(frame.metadata(starts), frame.metadata(lengths), frame.metadata(ids),
+                     frame.metadata(offsets));
             }
-            frame.retain(starts);
-            frame.retain(lengths);
-            frame.retain(ids);
         } else {
             call();
         }
@@ -343,20 +328,11 @@ void enqueue_interp(vdsp::Buffer<T> &out, const vdsp::Buffer<T> &x, int32_t taps
         auto table = impl::cachedTable<T>(taps, clock->p);
         const auto divider = makeDivider(static_cast<std::uint32_t>(clock->p));
         invokeKernel(table, count, clock->q, divider.magic, divider.shift);
-        frame.retain(table);
     } else {
         auto farrow = impl::cachedFarrowBuffers<T>(taps);
         auto idx = makeArgBuffer(grid.idx, backend);
         auto phase = makeArgBuffer(grid.phase, backend);
-#if VDSP_USE_JIT
-        invokeKernel(farrow.coef, farrow.den, idx, phase);
-#else
-        invokeKernel(farrow.coef, runtime::raw(farrow.den), runtime::raw(idx), runtime::raw(phase));
-#endif
-        frame.retain(farrow.coef);
-        frame.retain(farrow.den);
-        frame.retain(idx);
-        frame.retain(phase);
+        invokeKernel(farrow.coef, frame.metadata(farrow.den), frame.metadata(idx), frame.metadata(phase));
     }
 
     if (backend == Backend::Cpu) {
@@ -365,7 +341,6 @@ void enqueue_interp(vdsp::Buffer<T> &out, const vdsp::Buffer<T> &x, int32_t taps
     } else {
         outHalide.set_host_dirty(false);
         outHalide.set_device_dirty(true);
-        frame.record_output(outHalide);
     }
     if (allocateOut) {
         out = BufferStorage::adopt_halide(std::move(outHalide));
@@ -552,7 +527,7 @@ private:
 
     InterpSincParams params() const noexcept {
         return {fixedRatio_, ratios_ ? ratios_->storage() : nullptr, taps_,
-                static_cast<std::uint8_t>(padding_), ratios_.has_value()};
+                static_cast<int>(padding_), ratios_.has_value()};
     }
 
     InterpSincParams planned_params(const NodePlan &plan) const noexcept {

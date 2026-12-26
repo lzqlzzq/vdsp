@@ -32,12 +32,16 @@ vdsp::Buffer<float> view(owned.data(), 512, true);  // zero-copy external view (
 | `Buffer(Buffer &&)` | O(1) move; leaves source moved-from |
 | `Buffer(std::vector<T> &&)` | Zero-copy adoption into shared root storage |
 | `Buffer(T *data, size, bool inplace = false)` | Copies when `inplace == false`; wraps external memory when `inplace == true` |
-| `PackedBuffer(sequences, bool inplace = false)` | Allocates and copies when `inplace == false`; zero-copy adopts adjacent slices in O(k) when `inplace == true` |
+| `PackedBuffer(sequences, bool inplace = false)` | Moves the sole element of an rvalue vector for either flag. Otherwise copies by default or shares adjacent slices in O(k) with `inplace == true` |
 | `PackedBuffer(Buffer<T> &&contiguous, indices)` | Zero-copy move of contiguous storage |
 | `PackedBuffer::unpack(bool inplace = false)` | Allocates independent copies when `inplace == false`; returns zero-copy cropped views sharing root storage when `inplace == true` |
 
-If validation or a device call fails, constructors and `unpack()` throw without
-mutating the caller's input containers or buffers.
+Validation and device failures leave input sample buffers and sequence lists
+intact. A moved vector of starts can already be consumed when the by-value
+`indices` parameter is constructed. Keep external memory alive through the
+last use of every view and expression that refers to it. An rvalue batch
+returns its buffer and starts by value. Transfer calls on rvalues also
+return by value so subsequent lazy operations can own the result.
 
 ## Sequence-Start Indexing (`indices`)
 
@@ -49,11 +53,26 @@ increasing `std::vector<std::size_t>` of zero-based sequence starts:
   `[indices[i], indices[i + 1])` (and the last sequence extends to `size()`).
 - Structured bindings unpack `(buffer, indices)`: `auto &[buf, idx] = packed;`.
 
+When replacing the mutable buffer, preserve the validity of all sequence
+starts. `sequence_length()` throws `std::invalid_argument` if the replacement
+is too short and `std::out_of_range` for an unknown sequence.
+
 ## Device Residency and Transfers
 
 - `backend()` infers and validates the active backend (`Cpu`, `Metal`, `Cuda`, `OpenCL`).
 - `copy_to_device(backend)` explicitly uploads host data to the requested GPU backend.
 - `copy_to_host()` downloads device-dirty data back to host storage.
-- `device_free()` releases device memory on the active backend.
+- `device_free()` does nothing without a device allocation. It throws
+  `std::invalid_argument` for a crop or a shared allocation. On a unique
+  full buffer it discards device edits and marks host storage current.
+  Call `copy_to_host()` first to preserve device edits.
 - `set_host_dirty(bool dirty = true)` marks host modifications made through
   `data()` / `operator[]` before re-uploading to a GPU backend.
+
+
+Derived views share host and device dirty ranges. A transfer updates only
+the covered samples. Download pending device edits before writing host data.
+If a view spans both host and device edits, dirty queries, evaluation and
+transfers throw `std::invalid_argument`. Synchronize the modified slices
+separately before using the combined view. Independently wrapped pointers
+do not share this tracking.

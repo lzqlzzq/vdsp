@@ -24,9 +24,16 @@ See the [CPU example](../../example/interp/cpu.cpp) and
 
 ## Clocks and length planning
 
-Use `vdsp::interp::calc_output_length` and `vdsp::interp::calc_input_length`
-(single and packed overloads) to plan exact output and prefix lengths before
-evaluation. Tap count and padding never change output length.
+Use `calc_output_length(N, ratio)` or `calc_output_length(ratios)` for one
+sequence. For a packed batch, supply sequence starts as the last argument
+or pass a `PackedBuffer<T>` of ratios. These overloads return the total and
+the output starts. Round each sequence up separately before summing. Use
+`ceil(N * ratio)` for a fixed rate and the ceiling of the compensated clock
+for varying rates. Tap count and padding do not affect the length.
+
+Only a single sequence has prefix helpers. Use `calc_input_length(M, ratio)`
+or `calc_input_length(ratios, M)` for the shortest input prefix whose clock
+exceeds `M - 1`. Apply the helper separately to each sequence in a batch.
 
 ### Fixed rate
 
@@ -68,9 +75,11 @@ raise `std::runtime_error`.
 
 ## Accuracy and benchmarks
 
-[Single-sequence](../../test/interp/single.cpp) and
-[packed](../../test/interp/varlen.cpp) tests compare against direct
-double-precision Kaiser-sinc evaluation, requiring relative RMS error below
-`1e-5` (CPU `float`), `1e-9` (CPU `double`), and `1e-4` (GPU `float`). Run
+[Single-sequence tests](../../test/interp/single.cpp) compare against direct
+double-precision Kaiser-sinc evaluation. Relative RMS error must be below
+`1e-5` (CPU `float`), `1e-9` (CPU `double`), and `1e-4` (GPU `float`).
+[Packed tests](../../test/interp/varlen.cpp) compare each sequence with a
+separate CPU call. Maximum absolute difference must be at most `1e-6` for
+CPU `float` and `1e-12` for CPU `double`, and below `1e-4` for GPU `float`. Run
 `interp_bench` in Release to benchmark fixed, variable, packed, and optional
 `libsoxr` HQ/VR comparisons.

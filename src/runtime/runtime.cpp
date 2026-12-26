@@ -3,15 +3,13 @@
 #include <cstring>
 #include <stdexcept>
 
-namespace {
-void record_error(vdsp::runtime::ErrorContext &error, const char *message) {
-    std::lock_guard<std::mutex> lock(error.mutex);
-    if (!error.message[0]) {
-        const auto n = std::min(std::strlen(message), sizeof(error.message) - 1);
-        std::memcpy(error.message, message, n);
+void vdsp::runtime::ErrorContext::record(const char *text) {
+    std::lock_guard lock(mutex);
+    if (!message[0]) {
+        const auto n = std::min(std::strlen(text), sizeof(message) - 1);
+        std::memcpy(message, text, n);
     }
 }
-}  // namespace
 
 #if VDSP_USE_JIT
 #include "jit.hpp"
@@ -29,7 +27,7 @@ int halide_can_use_target_features(int count, const uint64_t *features) {
 
 extern "C" void vdsp_rt_error(void *context, const char *message) {
     if (!context) return;
-    record_error(*static_cast<vdsp::runtime::ErrorContext *>(context), message);
+    static_cast<vdsp::runtime::ErrorContext *>(context)->record(message);
 }
 #if VDSP_WITH_METAL
 extern "C" const halide_device_interface_t *vdsp_rt_metal_device_interface();
@@ -107,13 +105,9 @@ void require_host(const char *op, const char *input, const halide_buffer_t &buff
 }
 
 void invoke_device(const char *op, Backend backend, const std::function<int(void *)> &call) {
-    ErrorContext error;
 #if VDSP_USE_JIT
-    struct Context : Halide::JITUserContext { ErrorContext *error; } context;
-    context.error = &error;
-    context.handlers.custom_error = [](Halide::JITUserContext *ctx, const char *message) {
-        record_error(*static_cast<Context *>(ctx)->error, message);
-    };
+    JitContextSlot context;
+    auto &error = context.error;
     int status;
     try {
         status = call(static_cast<Halide::JITUserContext *>(&context));
@@ -121,6 +115,7 @@ void invoke_device(const char *op, Backend backend, const std::function<int(void
         fail(op, backend, "device operation", e.what());
     }
 #else
+    ErrorContext error;
     const int status = call(&error);
 #endif
     if (status) fail(op, backend, "device operation", std::to_string(status) + ": " + error.message);

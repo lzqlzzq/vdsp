@@ -1,4 +1,5 @@
 #include "reference.hpp"
+#include "../../src/fir/wave.hpp"
 #include <vdsp/fir.hpp>
 #include <algorithm>
 #include <cmath>
@@ -108,6 +109,21 @@ void matrix(Backend backend) {
     exercise<T>(backend, 2, 512, Window::Kaiser, Boundary::ReflectPad, 601, 300, {0, 530});
     exercise<T>(backend, 0, 4096, Window::Hann, Boundary::CircularPad, 19, 64, {0, 1, 6});
 }
+static_assert(vdsp::detail::max_wave_samples(true) == 715827883 - 1);
+static_assert(vdsp::detail::max_wave_samples(false) == std::numeric_limits<int>::max());
+
+void gpuWaves(Backend backend) {
+    // Four full float tables reach 64 MiB. Wave five must run after the drain.
+    constexpr int n = 2049;
+    PackedBuffer<float> px(Buffer<float>(n, 1.f), {0, 1024});
+    Buffer<float> cut(n);
+    for (int i = 0; i < n; ++i) cut[i] = 2000.f + i;
+    px.copy_to_device(backend);
+    auto y = lowpass(px, cut, 48000, 16384, 1, Window::Kaiser, Boundary::ClampPad).eval();
+    y.copy_to_host();
+    for (int i : {0, 511, 512, 1023, 1024, 2047, 2048}) near(y.buffer()[i], 1.0);
+}
+
 void waves() {
     // One more distinct row than the 16 MiB double table can hold.
     Buffer<double> x(257), cut(257);
@@ -133,8 +149,10 @@ void validation() {
     rejects([&] { (void)bandpass(x, b, a, 10, 4, 4).eval(); });
     rejects([&] { (void)lowpass(x, a, 10, 5, 0).eval(); });
     rejects([&] { (void)lowpass(x, a, 0, 5, 1).eval(); });
-    rejects([&] { (void)lowpass(x, a, 10, 5, 1, Window(5)).eval(); });
-    rejects([&] { (void)lowpass(x, a, 10, 5, 1, Window::Hann, Boundary(5)).eval(); });
+    for (int value : {5, 256, 257, -1, -256}) {
+        rejects([&] { (void)lowpass(x, a, 10, 5, 1, Window(value)).eval(); });
+        rejects([&] { (void)lowpass(x, a, 10, 5, 1, Window::Hann, Boundary(value)).eval(); });
+    }
     rejects([&] { (void)PackedBuffer<double>(x, {0, 0}); });
     rejects([&] { (void)lowpass(x, Buffer<double>(1, 3.0), 10, 5, 1).eval(); });
     rejects([&] { (void)lowpass(x, a, 10, 5, 1, Window::Hann, Boundary::Causal).eval(Backend::Cuda); });
@@ -167,6 +185,7 @@ int main(int argc, char **argv) {
                 Buffer<float> host(5, 1.0f);
                 rejects([&] { (void)lowpass(host, host, 10, 5, 2, Window::Hann, Boundary::Causal).eval(b); });
                 matrix<float>(b);
+                gpuWaves(b);
                 ran = true;
             }
         return ran ? 0 : 77;

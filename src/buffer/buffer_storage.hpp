@@ -3,19 +3,40 @@
 #include "vdsp/buffer.hpp"
 #include <HalideBuffer.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace vdsp::detail {
+
+// Sorted, disjoint half-open sample intervals. Only a view boundary can
+// split an interval. Keep the common whole-allocation case allocation-free.
+class DirtyRanges {
+public:
+    void add(int begin, int end);
+    void subtract(int begin, int end);
+    bool overlaps(int begin, int end) const;
+
+private:
+    struct Range { int begin, end; };
+    Range first_{0, 0};
+    std::vector<Range> ranges_;  // Replaces first_ when fragmented.
+};
 
 struct RootAllocation {
     // Declare vecHolder before rootHalide so rootHalide releases device/host
     // references before an adopted std::vector is destroyed.
     std::shared_ptr<void> vecHolder;
     Halide::Runtime::Buffer<void> rootHalide;
-    std::int32_t rootExtent = 0;
+    // Once a view exists, it can leave this descriptor stale even after
+    // its destruction. Concurrent read-only unpack calls can set this bit.
+    std::atomic<bool> viewsCreated{false};
     std::uint64_t deviceId = 0;
+    std::mutex mutex;
+    DirtyRanges hostDirtyRanges;
+    DirtyRanges deviceDirtyRanges;
 };
 
 struct BufferStorage {
@@ -26,33 +47,38 @@ struct BufferStorage {
     std::uint64_t rootDeviceId = 0;
     bool nonOwningExternal = false;
 
-    bool is_uniquely_owned() const noexcept {
-        return !nonOwningExternal && root && root.use_count() == 1 &&
-               rootOffset == 0 && halide.dimensions() == 1 &&
-               halide.dim(0).extent() == rootExtent;
+    bool is_full_view() const noexcept {
+        return rootOffset == 0 && halide.dim(0).extent() == rootExtent;
     }
 
-    void sync_root_device() noexcept {
-        if (root && rootOffset == 0 && halide.dimensions() == 1 &&
-            halide.dim(0).extent() == rootExtent && halide.has_device_allocation()) {
-            const auto dev = halide.raw_buffer()->device;
-            if (root->deviceId == 0 || root->deviceId == dev) {
-                root->rootHalide = halide;
-                root->deviceId = dev;
-                rootDeviceId = dev;
-            }
-        }
+    bool is_uniquely_owned() const noexcept {
+        return !nonOwningExternal && root.use_count() == 1 && is_full_view();
     }
+
+    // Read flags into a local descriptor. Concurrent evaluations must never
+    // write flags or initialize a lazy device refcount on a shared input.
+    halide_buffer_t descriptor() const {
+        auto raw = *halide.raw_buffer();
+        if (root->viewsCreated.load(std::memory_order_relaxed)) reconcile(raw);
+        return raw;
+    }
+    void reconcile(halide_buffer_t &raw) const;
+    void mark_written(bool device);
+    void mark_copied(bool toDevice);
+    void attach_device(Backend backend);
+    void refresh_flags();
 
     template<BufferElement T>
     Halide::Runtime::Buffer<T> to_typed() const {
-        return Halide::Runtime::Buffer<T>(halide);
+        Halide::Runtime::Buffer<T> typed(halide);
+        if (root->viewsCreated.load(std::memory_order_relaxed)) reconcile(*typed.raw_buffer());
+        return typed;
     }
 
     template<BufferElement T>
     void update_from(const Halide::Runtime::Buffer<T> &typed) {
         halide = typed;
-        sync_root_device();
+        mark_written(typed.device_dirty());
     }
 
     template<BufferElement T>
@@ -85,10 +111,12 @@ struct BufferStorage {
         const auto extent = hb.dim(0).extent();
         auto *data = hb.data();
         auto rootAlloc = std::make_shared<RootAllocation>();
+        // This first copy initializes Halide's device reference counter.
         rootAlloc->rootHalide = hb;
-        rootAlloc->rootExtent = extent;
         rootAlloc->deviceId = hb.has_device_allocation() ? hb.raw_buffer()->device : 0;
 
+        if (hb.host_dirty()) rootAlloc->hostDirtyRanges.add(0, extent);
+        if (hb.device_dirty()) rootAlloc->deviceDirtyRanges.add(0, extent);
         auto *storage = new BufferStorage();
         storage->halide = std::move(hb);
         storage->root = std::move(rootAlloc);
