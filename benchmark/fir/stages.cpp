@@ -8,7 +8,7 @@ int main() {
     ImageParam x(Float(32), 1), h(Float(32), 2), plan(Int(32), 2);
     Param<int32_t> base, taps, mode, shift;
     Param<uint32_t> magic;
-    auto fn = vdsp::detail::fir::pipeline(false, target, Float(32), x, h, plan, base, taps, mode, magic,
+    auto fn = vdsp::halide::fir::pipeline(false, target, Float(32), x, h, plan, base, taps, mode, magic,
                                           shift)
                   .compile_to_callable({x, h, plan, base, taps, mode, magic, shift}, target);
     constexpr int n = 65536;

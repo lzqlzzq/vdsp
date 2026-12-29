@@ -1,22 +1,27 @@
 # Sinc interpolation
 
 Include [`<vdsp/interp.hpp>`](../../include/vdsp/interp.hpp). Use
-`vdsp::interp::sinc` as a pipe stage closure or direct builder with
+`vdsp::interp::sinc` with
 `vdsp::interp::Padding` (`ZeroPad`, `ClampPad`, `ReflectPad`, `CircularPad`).
 Each rate is the number of **output samples per input sample**. Apply a low-pass
 filter before downsampling when the input contains energy above the local output
 Nyquist limit.
 
-Because resampling changes sequence length, `vdsp::interp::sinc` sets
-`preserves_length = false` and is rejected by `operator|=` at compile time. Use
-`.eval()`, value assignment `y = expr`, or `.eval_into(preallocated)` with
-`calc_output_length`.
+Use `sinc` to allocate the result. Use `sinc_into` to write an existing destination
+and return it by reference. Both accept a final optional backend. They infer
+the backend from the signal by default. Supply the exact planned size and,
+for packed results, the exact output starts. The function validates destination
+residency before dispatch. If the destination overlaps the signal or ratios,
+it copies a temporary result back to the original allocation. A batch with
+one start at zero uses the single-sequence kernel.
 
 ```cpp
 #include <vdsp/interp.hpp>
 
-auto y = (x | vdsp::interp::sinc(44100.0 / 48000.0, 64, vdsp::interp::Padding::ReflectPad)).eval();
-const auto outLen = vdsp::interp::calc_output_length(x.size(), 44100.0 / 48000.0);
+vdsp::Buffer<float> x(48000, 0.25f);
+constexpr double ratio = 44100.0 / 48000.0;
+vdsp::Buffer<float> dst(vdsp::interp::calc_output_length(x.size(), ratio));
+vdsp::interp::sinc_into(dst, x, ratio, 64, vdsp::interp::Padding::ReflectPad);
 ```
 
 See the [CPU example](../../example/interp/cpu.cpp) and

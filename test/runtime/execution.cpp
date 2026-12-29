@@ -1,15 +1,14 @@
 // Exercise the shared error boundary with real kernels, not the public argument validator.
 #include "runtime/runtime.hpp"
-#include "expr/execution_frame.hpp"
+#include "runtime/execution_scope.hpp"
 #include "vdsp/biquad.hpp"
 #include "utils/divider.hpp"
 #if VDSP_USE_JIT
 #include "runtime/jit.hpp"
-#include "biquad/pipeline.hpp"
 #else
-#include "biquad_kernels.hpp"
 extern "C" void vdsp_rt_error(void *, const char *);
 #endif
+#include "biquad_kernels.hpp"
 #include <atomic>
 #include <cstdio>
 #include <stdexcept>
@@ -52,7 +51,7 @@ bool frameFailure(int failAt) {
     input.raw_buffer()->device = reinterpret_cast<std::uintptr_t>(&probe);
     input.raw_buffer()->device_interface = &device;
     try {
-        vdsp::detail::ExecutionFrame frame(vdsp::Backend::Metal);
+        vdsp::runtime::ExecutionScope frame(vdsp::Backend::Metal);
         for (int i = 0; i <= failAt; ++i) {
             Halide::Runtime::Buffer<int> metadata(1);
             auto *arg = frame.metadata(metadata);
@@ -82,10 +81,6 @@ bool frameFailure(int failAt) {
 int main() {
     if (!frameFailure(0) || !frameFailure(16)) return 1;
     std::atomic<int> failures{0};
-#if VDSP_USE_JIT
-    vdsp::runtime::JitCache<int> cache;
-    std::atomic<int> compilations{0};
-#endif
     std::vector<std::thread> threads;
     for (int worker = 0; worker < 4; ++worker) {
         threads.emplace_back([&, worker] {
@@ -108,29 +103,18 @@ int main() {
                 if (!device_error) ++failures;
                 vdsp::runtime::invoke_device("copy_test", vdsp::Backend::Cpu, [](void *) { return 0; });
                 Halide::Runtime::Buffer<float> x(8), cut(8), wrongOutput(1);
-                Halide::Runtime::Buffer<int32_t> start(2), len(2), unused(1);
+                Halide::Runtime::Buffer<int32_t> start(2), len(2);
                 Halide::Runtime::Buffer<uint8_t> reset(2);
-                x.fill(0.1f); cut.fill(1000.0f); len.fill(4); unused.fill(0); reset.fill(0);
+                x.fill(0.1f); cut.fill(1000.0f); len.fill(4); reset.fill(0);
                 start(0) = 0; start(1) = 4;
                 const auto divider = vdsp::detail::makeDivider(4);
                 bool caught = false;
                 try {
-#if VDSP_USE_JIT
-                    auto fn = cache.get("biquad", vdsp::Backend::Cpu, 0, [&](const Halide::Target &target) {
-                        ++compilations;
-                        return vdsp::detail::compilePipeline<float, double, false, false>(target);
-                    });
-                    vdsp::runtime::invoke("biquad", vdsp::Backend::Cpu, wrongOutput, fn,
-                        x, cut, start, len, reset, 48000.0, 0.707, 4, divider.magic,
-                        divider.shift, 2, 0);
-#else
-                    using vdsp::runtime::raw;
-                    auto fn = vdsp::generated::biquad_direct(vdsp::Backend::Cpu, x.type());
-                    vdsp::runtime::invoke("biquad", vdsp::Backend::Cpu, wrongOutput, fn,
-                        raw(x), raw(cut), raw(start), raw(len), raw(reset),
-                        raw(unused), raw(unused), raw(unused), raw(unused), raw(unused),
-                        raw(unused), 48000.0, 0.707, 4, divider.magic, divider.shift, 2, 0, 0, 0);
-#endif
+                    vdsp::runtime::ExecutionScope scope(vdsp::Backend::Cpu);
+                    auto fn = vdsp::generated::biquad_direct<float>(vdsp::Backend::Cpu);
+                    scope.enqueue("biquad", wrongOutput, fn, x, scope.metadata(cut), scope.metadata(start),
+                                  scope.metadata(len), scope.metadata(reset), 48000.0, 0.707, 4,
+                                  divider.magic, divider.shift, 2, 0);
                 } catch (const std::runtime_error &error) {
                     const std::string message = error.what();
                     caught = message.find("vdsp::biquad:") != std::string::npos &&
@@ -140,26 +124,18 @@ int main() {
                 }
                 if (!caught) ++failures;
                 vdsp::Buffer<float> bx(8, 0.1f), bcut(8, 1000.0f);
-                auto out = vdsp::biquad::lowpass(bx, bcut, 48000, 0.707, 4).eval();
+                auto out = vdsp::biquad::lowpass(bx, bcut, 48000, 0.707, 4);
                 if (out.size() != 8) ++failures;
             } catch (...) { ++failures; }
         });
     }
     for (auto &thread : threads) thread.join();
 #if VDSP_USE_JIT
-    if (compilations != 1) ++failures;
-    vdsp::runtime::JitCache<int> first, second;
-    for (int value : {1, 2}) {
-        auto fn = (value == 1 ? first : second).get("cache_test", vdsp::Backend::Cpu, 0,
-            [&](const Halide::Target &target) {
-                Halide::Func f; Halide::Var i;
-                f(i) = value;
-                return f.compile_to_callable({}, target);
-            });
-        Halide::Runtime::Buffer<int32_t> out(1);
-        vdsp::runtime::invoke("cache_test", vdsp::Backend::Cpu, out, fn);
-        if (out(0) != value) ++failures;
-    }
+    // The generated slot reuses its compiled callable. A second variant has a separate ABI.
+    auto direct = vdsp::generated::biquad_direct<float>(vdsp::Backend::Cpu);
+    auto again = vdsp::generated::biquad_direct<float>(vdsp::Backend::Cpu);
+    auto gather = vdsp::generated::biquad_gather<float>(vdsp::Backend::Cpu);
+    if (&direct.fn != &again.fn || &direct.fn == &gather.fn) ++failures;
 #endif
     std::printf("runtime error/recovery/cache tests: %d failure(s)\n", failures.load());
     return failures ? 1 : 0;

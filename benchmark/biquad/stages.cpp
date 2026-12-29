@@ -53,7 +53,7 @@ int main() {
     auto bx = toHalideBuffer(x), bc = toHalideBuffer(cut);
     auto vx = benchmark::toBuffer(x), vc = benchmark::toBuffer(cut);
 
-    auto graph = vdsp::detail::buildPipelineGraph<double, false>();
+    auto graph = vdsp::halide::biquad::buildPipelineGraph<double, false>();
     const std::vector<Halide::Argument> &args = graph.args;
 
     Halide::Var c("c");
@@ -141,7 +141,7 @@ int main() {
                                 times.rerun + times.gather;
 
         auto libraryCall = [&]() {
-            auto y = vdsp::biquad::lowpass(vx, vc, kSf, 1.0 / std::sqrt(2.0), chunkSizeRequest).eval();
+            auto y = vdsp::biquad::lowpass(vx, vc, kSf, 1.0 / std::sqrt(2.0), chunkSizeRequest);
             return y.size();
         };
         libraryCall();

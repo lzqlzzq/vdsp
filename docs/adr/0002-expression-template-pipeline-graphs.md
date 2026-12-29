@@ -1,44 +1,30 @@
 # ADR 0002 — Expression-template pipeline graphs
 
-Status — Tier 1 partially implemented. Tier 2 deferred.
+**Superseded by direct operators and [Halide pipelines](../pipelines.md).**
 
-## Constraint
+## Context
 
-C++20 expression templates can capture an operator chain through `operator|`
-or a future `vdsp::graph` builder. The C++ compiler can specialize a traversal
-of the resulting syntax tree. The installed AOT package contains runtime
-headers and a fixed set of compiled kernels. It has no Halide compiler or LLVM
-to generate fused machine code for an arbitrary new tree.
+The original implementation built a runtime expression graph from C++ pipe
+and arithmetic operators. It validated the graph, planned intermediate
+storage and submitted separate kernels. An installed AOT runtime could only
+select precompiled kernels. It could not compile an arbitrary new graph into
+one fused kernel.
 
-## Tier 1 — Execution graph for AOT and JIT
+## Decision
 
-The executor validates a typed DAG and plans sequence boundaries before
-dispatch. It tracks last use and reuses compatible temporary allocations
-within one evaluation. Cross-call allocation reuse and shared uploads of
-common sequence metadata are deferred. Operators prepare metadata per stage.
+Use direct function calls for FIR, biquad and interpolation. Each call owns
+its validation, temporary storage and synchronization. The caller controls
+destination reuse through named functions. Remove the expression executor,
+pipe closures and pointwise arithmetic subsystem.
 
-The framework retains arguments on an ordered device queue and performs
-one terminal device synchronization. Large [FIR](../operators/fir.md) calls
-can drain earlier between waves. The biquad scan also has internal GPU-to-host
-dependencies. On failure the frame drains before releasing retained storage.
-Standalone synchronous invocation remains available.
+Define custom fusion as a Halide Func graph. Use the same registered Generator
+for build-time AOT compilation and cached development JIT compilation.
+Keep the compiler headers opt-in. A standard AOT consumer needs only the
+installed package.
 
-Preserve the per-piece cutoff grid and sequence isolation of [FIR](../operators/fir.md).
+## Consequences
 
-Consider folding scalar gains into FIR taps or biquad numerator coefficients.
-Combine two linear time-invariant FIR stages by convolving their taps only
-when intermediate truncation, delay, and boundary extension are equivalent.
-Check rounding budgets and observable in-place writes before each rewrite.
-
-## Tier 2 — Kernel fusion
-
-In development, compose eligible buildAlgorithm subgraphs as Halide Func
-expressions. Schedule the resulting graph in JIT mode. For known graphs,
-offer an optional consumer CMake generator at build time. Ship its compiled
-AOT artifacts with the consumer. Cache by graph structure, type and target.
-
-Preserve global synchronization across the two-pass biquad affine chunk scan
-and between large-filter overlap-save Stockham stages. Treat variable-rate
-sinc_interp as a clock-domain crossing. Recompute lengths, sample locations
-and sequence starts before scheduling downstream stages. These boundaries
-limit fusion even when the graph planner can reuse storage.
+Rebuild callers and replace every lazy evaluation with a direct call.
+Separate GPU calls synchronize separately. Preserve filter grid boundaries,
+sequence resets and the biquad state scan when composing algorithms.
+Recalculate output starts and lengths at each interpolation clock change.

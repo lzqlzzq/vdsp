@@ -1,16 +1,11 @@
 #include "design.hpp"
-#include "op.hpp"
+#include "runtime/operator.hpp"
 #include "wave.hpp"
 #include "buffer/buffer_storage.hpp"
 #include "runtime/runtime.hpp"
 #include "utils/divider.hpp"
 #include "utils/validation.hpp"
-#if VDSP_USE_JIT
-#include "pipeline.hpp"
-#include "runtime/jit.hpp"
-#else
 #include "fir_kernels.hpp"
-#endif
 
 #include <algorithm>
 #include <bit>
@@ -23,12 +18,25 @@
 
 namespace vdsp::detail {
 
+struct FirParams {
+    const BufferStorage *lowCutOff = nullptr;
+    const BufferStorage *highCutOff = nullptr;
+    double sf = 0.0;
+    std::size_t taps = 0;
+    std::size_t chunkSize = 0;
+    std::uint8_t response = 0;
+    int window = 0;
+    int boundary = 0;
+    std::int8_t constantCutOff = 0;
+};
+
+
 namespace {
 constexpr auto op = "fir";
 constexpr std::size_t scratchLimit = 4 * 1024 * 1024;
 using vdsp::fir::Boundary;
 using vdsp::fir::Frequencies;
-using vdsp::fir::Response;
+using vdsp::fir::detail::Response;
 using vdsp::fir::Weights;
 using vdsp::fir::Window;
 
@@ -61,21 +69,9 @@ template<Sample T>
 void enqueue_fir(Backend backend, Halide::Runtime::Buffer<T> &out,
                  const Halide::Runtime::Buffer<T> &x, Halide::Runtime::Buffer<T> &h,
                  Halide::Runtime::Buffer<int> &plan, int base, int taps, Boundary mode, int chunk,
-                 bool packed, ExecutionFrame &frame) {
-#if VDSP_USE_JIT
-    static runtime::JitCache<bool> cache;
-    auto fn = cache.get(op, backend, packed, [&](const Halide::Target &target) {
-        auto t = Halide::type_of<T>();
-        Halide::ImageParam input(t, 1), filter(t, 2), metadata(Halide::Int(32), 2);
-        Halide::Param<int32_t> b, n, m, s;
-        Halide::Param<uint32_t> magic;
-        return fir::pipeline(packed, target, t, input, filter, metadata, b, n, m, magic, s)
-            .compile_to_callable({input, filter, metadata, b, n, m, magic, s}, target);
-    });
-#else
+                 bool packed, runtime::ExecutionScope &frame) {
     auto fn =
-        packed ? generated::fir_packed(backend, x.type()) : generated::fir_single(backend, x.type());
-#endif
+        packed ? generated::fir_packed<T>(backend) : generated::fir_single<T>(backend);
     auto divider = makeDivider(chunk);
     h.set_host_dirty();
     plan.set_host_dirty();
@@ -86,7 +82,7 @@ void enqueue_fir(Backend backend, Halide::Runtime::Buffer<T> &out,
 template<Sample T>
 void execute_fir(Backend backend, Buffer<T> &out, const Buffer<T> &x,
                  std::span<const std::size_t> indices, const FirParams &params,
-                 ExecutionFrame &frame) {
+                 runtime::ExecutionScope &frame) {
     const auto response = static_cast<Response>(params.response);
     const auto window = static_cast<Window>(params.window);
     const auto mode = static_cast<Boundary>(params.boundary);
@@ -107,10 +103,8 @@ void execute_fir(Backend backend, Buffer<T> &out, const Buffer<T> &x,
     thread_local Weights scratch;
     scratch.resize(static_cast<std::size_t>(half));
 
-    const bool allocateOut = (out.storage() == nullptr);
     auto xHalide = x.storage()->template to_typed<T>();
-    Halide::Runtime::Buffer<T> outHalide =
-        allocateOut ? Halide::Runtime::Buffer<T>(total) : out.storage()->template to_typed<T>();
+    Halide::Runtime::Buffer<T> outHalide(total);
     if (backend != Backend::Cpu && !outHalide.has_device_allocation()) {
         runtime::invoke_device(op, backend, [&](void *ctx) {
             return outHalide.device_malloc(device_interface(backend), ctx);
@@ -241,7 +235,6 @@ void execute_fir(Backend backend, Buffer<T> &out, const Buffer<T> &x,
                         frame);
         } else {
             Halide::Runtime::Buffer<T> dst(crop_varlen_buffer(outHalide, backend, begin, at - begin));
-            frame.retain(dst);
             enqueue_fir(backend, dst, xHalide, table, plan, begin, taps, mode, chunk, packed, frame);
         }
         begin = at;
@@ -254,17 +247,13 @@ void execute_fir(Backend backend, Buffer<T> &out, const Buffer<T> &x,
         outHalide.set_host_dirty(false);
         outHalide.set_device_dirty(true);
     }
-    if (allocateOut) {
-        out = BufferStorage::adopt_halide(std::move(outHalide));
-    } else {
-        out.storage()->update_from(outHalide);
-    }
+    out = BufferStorage::adopt_halide(std::move(outHalide));
 }
 
 }  // namespace
 
 template<Sample T>
-bool FirOp::validate(Backend backend, std::int32_t total,
+bool validate_fir(Backend backend, std::int32_t total,
                      std::span<const std::size_t> indices, const FirParams &params) {
     if (!backend_enabled(backend) || (backend != Backend::Cpu && sizeof(T) != 4)) {
         invalid(op, "unsupported backend or type");
@@ -320,92 +309,28 @@ bool FirOp::validate(Backend backend, std::int32_t total,
     return constant;
 }
 
-namespace {
 
-template<Sample T>
-class FirPrimitive final : public Primitive<T> {
-public:
-    FirPrimitive(ControlRef<T> low, std::optional<ControlRef<T>> high, double sf,
-                 std::size_t taps, std::size_t chunkSize, std::uint8_t response,
-                 Window window, Boundary boundary)
-        : lowCutOff_(std::move(low)), highCutOff_(std::move(high)), sf_(sf),
-          taps_(taps), chunkSize_(chunkSize), response_(response), window_(window),
-          boundary_(boundary) {}
-
-    bool aliases_control(const BufferStorage *dst) const noexcept override {
-        return buffers_alias(lowCutOff_.storage(), dst) ||
-               (highCutOff_ && buffers_alias(highCutOff_->storage(), dst));
-    }
-
-    NodePlan plan(Backend backend, std::span<const ClockDomain> inputs) const override {
-        const auto &in = inputs.front();
-        if (const auto *idx = lowCutOff_.indices(); idx && !std::ranges::equal(*idx, in.indices)) {
-            invalid(op, "packed cutoff indices must match signal indices");
-        }
-        if (highCutOff_) {
-            const auto *idx = highCutOff_->indices();
-            if (idx && !std::ranges::equal(*idx, in.indices)) {
-                invalid(op, "packed high cutoff indices must match signal indices");
-            }
-        }
-        const bool constant = FirOp::validate<T>(backend, in.length, in.indices, params());
-        auto result = preserve_domain(in);
-        result.aux = constant ? 1 : 0;
-        return result;
-    }
-
-private:
-    const ControlRef<T> lowCutOff_;
-    const std::optional<ControlRef<T>> highCutOff_;
-    const double sf_;
-    const std::size_t taps_, chunkSize_;
-    const std::uint8_t response_;
-    const Window window_;
-    const Boundary boundary_;
-
-    FirParams params(std::int8_t constantCutOff = 0) const noexcept {
-        return {lowCutOff_.storage(), highCutOff_ ? highCutOff_->storage() : nullptr,
-                sf_, taps_, chunkSize_, response_, static_cast<int>(window_),
-                static_cast<int>(boundary_), constantCutOff};
-    }
-
-    void eval_single(Backend backend, SignalBuffers<T> inputs, const NodePlan &plan,
-                     Buffer<T> &out, ExecutionFrame &frame) const override {
-        execute_fir(backend, out, *inputs[0], {}, params(static_cast<std::int8_t>(plan.aux)), frame);
-    }
-
-    void eval_packed(Backend backend, SignalBuffers<T> inputs, std::span<const ClockDomain> domains,
-                     const NodePlan &plan, Buffer<T> &out, ExecutionFrame &frame) const override {
-        execute_fir(backend, out, *inputs[0], domains[0].indices,
-                    params(static_cast<std::int8_t>(plan.aux)), frame);
-    }
-};
-
-}  // namespace
 }  // namespace vdsp::detail
 
 namespace vdsp::fir::detail {
-
-template<Sample T, bool Packed>
-BasicExpr<T, Packed> make_fir_expr(BasicExpr<T, Packed> in, ControlRef<T> lowCutOff,
-                                  std::optional<ControlRef<T>> highCutOff, double sf,
-                                  std::size_t taps, std::size_t chunkSize, std::uint8_t response,
-                                  Window window, Boundary boundary) {
-    return vdsp::detail::make_prim_node<T, Packed>(
-        vdsp::detail::FirPrimitive<T>(std::move(lowCutOff), std::move(highCutOff), sf, taps,
-                                      chunkSize, response, window, boundary), in);
+template<Sample T>
+Buffer<T> apply(const Buffer<T> &x, const Buffer<T> &low, const Buffer<T> *high,
+                double sf, std::size_t taps, std::size_t chunkSize, Window window, Boundary boundary,
+                std::optional<Backend> backend, Response response, std::span<const std::size_t> indices,
+                Buffer<T> *dst) {
+    const auto active = runtime::resolve("fir", x, backend);
+    if (dst) runtime::require_destination("fir", active, dst->storage());
+    vdsp::detail::FirParams params{low.storage(), high ? high->storage() : nullptr, sf, taps, chunkSize,
+                                  static_cast<std::uint8_t>(response), static_cast<int>(window),
+                                  static_cast<int>(boundary)};
+    params.constantCutOff = vdsp::detail::validate_fir<T>(active, static_cast<int>(x.size()), indices, params);
+    auto out = vdsp::detail::BufferStorage::make_empty<T>();
+    runtime::ExecutionScope scope(active);
+    vdsp::detail::execute_fir(active, out, x, indices, params, scope);
+    scope.sync("fir", out.storage()->halide.raw_buffer());
+    if (dst) runtime::copy_back("fir", active, *dst, out);
+    return out;
 }
-
-#define VDSP_INSTANTIATE_FIR(T, P)                                                           \
-    template BasicExpr<T, P> make_fir_expr(BasicExpr<T, P>, ControlRef<T>,                    \
-        std::optional<ControlRef<T>>, double, std::size_t, std::size_t, std::uint8_t,         \
-        Window, Boundary);
-
-VDSP_INSTANTIATE_FIR(float, false)
-VDSP_INSTANTIATE_FIR(float, true)
-VDSP_INSTANTIATE_FIR(double, false)
-VDSP_INSTANTIATE_FIR(double, true)
-
-#undef VDSP_INSTANTIATE_FIR
-
+template Buffer<float> apply(const Buffer<float> &, const Buffer<float> &, const Buffer<float> *, double, std::size_t, std::size_t, Window, Boundary, std::optional<Backend>, Response, std::span<const std::size_t>, Buffer<float> *);
+template Buffer<double> apply(const Buffer<double> &, const Buffer<double> &, const Buffer<double> *, double, std::size_t, std::size_t, Window, Boundary, std::optional<Backend>, Response, std::span<const std::size_t>, Buffer<double> *);
 }  // namespace vdsp::fir::detail

@@ -1,9 +1,7 @@
 # Blockwise time-varying FIR filters
 
-Include [`<vdsp/fir.hpp>`](../../include/vdsp/fir.hpp). Use the pipe stage
-closures and direct functional builders in `vdsp::fir`. All FIR stages preserve
-sequence length (`same`-mode $N \to N$, `preserves_length = true`) and operate
-on both `vdsp::Buffer<T>` and `vdsp::PackedBuffer<T>`.
+Include [`<vdsp/fir.hpp>`](../../include/vdsp/fir.hpp). Use functions in `vdsp::fir`
+for both `vdsp::Buffer<T>` and `vdsp::PackedBuffer<T>`. Each preserves length.
 
 | Function | Cutoff arguments | Tap count |
 |---|---|---|
@@ -15,14 +13,17 @@ on both `vdsp::Buffer<T>` and `vdsp::PackedBuffer<T>`.
 ```cpp
 #include <vdsp/fir.hpp>
 
-auto y = (x | vdsp::fir::lowpass(cutOff, 48000.0, 63, 256)).eval();
-x |= vdsp::fir::highpass(cutOff, 48000.0, 63, 256,
+auto y = vdsp::fir::lowpass(x, cutOff, 48000.0, 63, 256);
+vdsp::fir::highpass_(x, cutOff, 48000.0, 63, 256,
                          vdsp::fir::Window::Hann, vdsp::fir::Boundary::ReflectPad);
 ```
 
-Defaults are `Window::Kaiser` and `Boundary::Causal`. Backend is inferred from
-input signal residency on `.eval()` / `.eval_into()` / `|=` or asserted via
-`.eval(backend)`.
+Defaults are `Window::Kaiser` and `Boundary::Causal`. The optional final
+backend defaults to the signal backend. Append `_` to any function name to
+update the signal and return it by reference. Parallel convolution reads
+neighboring samples. The function computes a temporary result and copies it
+back to the original host or device allocation. A cutoff can overlap the
+signal. Each band cutoff can independently use flat or packed storage.
 
 ## Input contract
 
@@ -37,7 +38,7 @@ or a `PackedBuffer<T>` control with matching `indices()`.
 Supply current host cutoff data for every backend. Supply current host signal
 data on CPU, or a device-resident `float` signal on GPU. Invalid arguments raise
 `std::invalid_argument`. Execution failures raise `std::runtime_error`.
-See [buffer.md](../buffer.md), [expr.md](../expr.md), and [runtime.md](../runtime.md)
+See [buffer.md](../buffer.md) and [runtime.md](../runtime.md)
 for residency, in-place aliasing, and synchronization guarantees.
 
 ## Coefficient grid
@@ -62,7 +63,7 @@ so the plan extent product fits in signed 32 bits. A split inside a piece
 preserves the mean of the entire piece.
 
 On GPU, count the bytes of coefficient tables and plans retained by this FIR
-stage. Once the total reaches 64 MiB, synchronize and release completed work
+call. Once the total reaches 64 MiB, synchronize and release completed work
 before preparing another wave. The last wave can exceed the threshold by
 its own metadata size. A single wave requires no intermediate synchronization.
 This limit excludes signal storage and device copies of the metadata.

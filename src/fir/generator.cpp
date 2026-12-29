@@ -16,7 +16,7 @@ class FirGenerator : public Halide::Generator<FirGenerator> {
         output.set_type(sample_type);
     }
     void generate() {
-        output = vdsp::detail::fir::pipeline(varlen, get_target(), sample_type, x, h, plan, base, taps,
+        output = vdsp::halide::fir::pipeline(varlen, get_target(), sample_type, x, h, plan, base, taps,
                                              mode, magic, shift);
     }
 };

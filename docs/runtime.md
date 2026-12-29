@@ -13,8 +13,9 @@ const bool has_cpu = vdsp::backend_enabled(vdsp::Backend::Cpu);
 const halide_device_interface_t *cpu_dev = vdsp::device_interface(vdsp::Backend::Cpu);
 ```
 
-- `Backend::Cpu` is the default backend for every operator and is always
-  compiled into `vdsp::vdsp`.
+- Each direct operator infers the backend from the input allocation. CPU is
+  always available. An explicit final backend overrides inference. A CPU call
+  can read an uploaded signal when the host copy is current.
 - `backend_enabled(backend)` reports whether `vdsp` was built with support for
   `backend` (configured via `VDSP_GPU_BACKENDS`). It is a build-time capability
   query, not a hardware or driver probe.
@@ -40,11 +41,12 @@ backend, JIT, or precision fallbacks**:
 |---|---|---|
 | Primary signal input | Non-null host storage and `!device_dirty()` | Active device allocation on `device_interface(backend)` and `!host_dirty()` |
 | Host-read control buffer (cutoff, ratios) | Non-null host storage and `!device_dirty()` | Non-null host storage and `!device_dirty()` |
-| Returned output buffer | Current on host | Current on the selected GPU (`device_dirty() == true`), not downloaded |
+| Reused destination | Host storage with no attached device or pending device edits | Existing allocation on the selected device interface |
+| Allocated output | Host only | Current on the selected GPU (`device_dirty() == true`), not downloaded |
 
 Callers manage external uploads and downloads explicitly via
 `Buffer::copy_to_device(backend)` and `Buffer::copy_to_host()` so chained GPU
-expressions keep intermediate signals on the device:
+calls keep intermediate signals on the device:
 
 ```cpp
 #include <vdsp/vdsp.hpp>
@@ -53,7 +55,7 @@ void transfer_roundtrip(vdsp::Backend backend) {
     vdsp::Buffer<float> x(4096, 0.25f);
     if (backend != vdsp::Backend::Cpu && vdsp::backend_enabled(backend)) {
         x.copy_to_device(backend);
-        auto y = (x * 2.0f + 0.5f).eval();  // stays resident on backend
+        auto y = vdsp::interp::sinc(x, 1.5, 32);
         y.copy_to_host();
     }
 }
@@ -61,16 +63,16 @@ void transfer_roundtrip(vdsp::Backend backend) {
 
 ## Synchronization and Lifetime
 
-- Expression evaluation submits all dependent stages onto Halide's ordered
-  device stream via `ExecutionFrame::enqueue(...)`, retains per-stage uploaded metadata
-  and temporary device buffers in an `ExecutionFrame`, and executes **one
-  terminal `device_sync`** (`runtime::finish`) on the final output before
-  returning. Large [FIR waves](operators/fir.md) can require an earlier drain.
-- If an intermediate stage fails on GPU, the `ExecutionFrame` destructor drains
-  outstanding device work via `device_sync` before releasing retained buffers.
-- Because device execution finishes before `.eval()` / `.eval_into()` / `|=`
-  returns, caller input buffers may be destroyed or reused immediately after
-  return without racing asynchronous kernels.
+- Each operator and [custom invocation](pipelines.md) completes before return.
+  `runtime::ExecutionScope` retains GPU buffer descriptors and a separate error
+  context per submission in stable deques. It checks asynchronous errors after
+  `runtime::finish` synchronizes the output. On failure it drains pending work
+  before releasing resources.
+- Large [FIR waves](operators/fir.md) can require an earlier synchronization.
+  FIR in-place calls and overlapping interpolation calls also complete the
+  device copy back to the original allocation before return.
+- Reuse or destroy arguments after the call. A kernel or copy failure can
+  leave a destination partially written. Restore the data before reuse.
 - Dirty flags reflect shared sample ranges in the root allocation. A view
   spanning incompatible edits must be synchronized through its slices.
   Callers modifying host memory of a GPU-resident buffer directly through
@@ -91,9 +93,10 @@ behind the same public headers and `vdsp::vdsp` CMake target:
   ahead of the `SSE2` baseline (`x86-64-{linux,osx}-avx-avx2-fma;x86-64-{linux,osx}`);
   arm64 presets target NEON. Always place the baseline CPU target last in
   `VDSP_AOT_TARGETS`.
-- **JIT compilation cache:** JIT builds construct the native host target in
-  `src/runtime/` and cache compiled `Halide::Callable` pipelines per
-  `(Backend, Key)`.
+- **JIT compilation cache** — A generated selector keeps a
+  `runtime::JitGeneratorSlot` per variant and sample type. The slot serializes
+  compilation and caches successful callables by backend. It uses the host
+  CPU features and the requested GPU feature.
 
 ## Error Handling and Concurrency
 
@@ -115,8 +118,8 @@ behind the same public headers and `vdsp::vdsp` CMake target:
 | `runtime::require_host(op, input, buf)` | Enforce `buf.host != nullptr && !buf.device_dirty()` or throw `std::invalid_argument`. |
 | `runtime::require_input(op, backend, buf)` | Verify `backend_enabled(backend)` and enforce host residency on CPU or matching `device_interface(backend)` residency with `!buf.host_dirty()` on GPU. |
 | `runtime::buffer_backend(op, buf)` | Infer and validate the active `Backend` of `buf` from its `device` handle and `device_interface`. |
-| `runtime::enqueue(op, backend, out, kernel, args...)` | Enqueue an AOT or JIT kernel onto Halide's ordered stream without syncing. |
-| `runtime::invoke(op, backend, out, kernel, args...)` | Execute `enqueue` followed by `finish`. |
+| `runtime::resolve` | Select and validate the backend for a signal. |
+| `runtime::require_destination` | Check destination residency before dispatch. |
+| `runtime::ExecutionScope::enqueue` | Submit a kernel with a per-call context and retain GPU resources. |
 | `runtime::invoke_device(op, backend, fn)` | Run low-level `halide_device_interface_t` operations under a per-call error handler. |
 | `runtime::finish(op, backend, out)` | Verify GPU output residency and run `device_sync` without downloading device data. |
-| `runtime::JitCache<Key>` | Thread-safe per-operator cache mapping `(Backend, Key)` to compiled `Halide::Callable` instances. |

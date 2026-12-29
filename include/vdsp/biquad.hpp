@@ -1,9 +1,10 @@
 #pragma once
 
-#include "vdsp/expr.hpp"
+#include "vdsp/buffer.hpp"
 
 #include <cstddef>
-#include <cstdint>
+#include <optional>
+#include <stdexcept>
 #include <utility>
 
 namespace vdsp::biquad {
@@ -12,68 +13,119 @@ using vdsp::Sample;
 
 enum class Type { LowPass, HighPass };
 
-namespace detail {
+template<Sample T>
+Buffer<T> filter(const Buffer<T> &x, const Buffer<T> &cutOff, double sf, double Q,
+                 std::size_t chunkSize, Type type, std::optional<Backend> backend = std::nullopt);
 
-using vdsp::detail::ControlRef;
+template<Sample T>
+Buffer<T> &filter_(Buffer<T> &x, const Buffer<T> &cutOff, double sf, double Q, std::size_t chunkSize,
+                   Type type, std::optional<Backend> backend = std::nullopt);
 
-template<Sample T, bool Packed>
-BasicExpr<T, Packed> make_biquad_expr(BasicExpr<T, Packed> in, ControlRef<T> cutOff,
-                                     double sf, double Q, std::size_t chunkSize, Type type);
+template<Sample T>
+PackedBuffer<T> filter(const PackedBuffer<T> &x, const Buffer<T> &cutOff, double sf, double Q,
+                       std::size_t chunkSize, Type type, std::optional<Backend> backend = std::nullopt);
 
-template<ControlInput C>
-struct BiquadStage : vdsp::detail::StageTag {
-    static constexpr bool preserves_length = true;
+template<Sample T>
+PackedBuffer<T> &filter_(PackedBuffer<T> &x, const Buffer<T> &cutOff, double sf, double Q,
+                         std::size_t chunkSize, Type type,
+                         std::optional<Backend> backend = std::nullopt);
 
-    ControlRef<control_sample_t<C>> cutOff;
-    double sf;
-    double Q;
-    std::size_t chunkSize;
-    Type type;
-
-    template<SignalInput In>
-        requires CompatibleControl<In, C>
-    auto operator()(In &&in) const {
-        return make_biquad_expr(vdsp::detail::as_expr(std::forward<In>(in)), cutOff,
-                                sf, Q, chunkSize, type);
-    }
-};
-
-}  // namespace detail
-
-// Pipe stage closures (preserves_length = true)
-template<ControlInput C>
-auto filter(C &&cutOff, double sf, double Q, std::size_t chunkSize, Type type) {
-    return detail::BiquadStage<std::remove_cvref_t<C>>{
-        {}, detail::ControlRef<control_sample_t<C>>(std::forward<C>(cutOff)), sf, Q, chunkSize, type};
+template<Sample T>
+PackedBuffer<T> filter(const PackedBuffer<T> &x, const PackedBuffer<T> &cutOff, double sf, double Q,
+                       std::size_t chunkSize, Type type,
+                       std::optional<Backend> backend = std::nullopt) {
+    if (cutOff.indices() != x.indices())
+        throw std::invalid_argument("vdsp::biquad: cutOff indices must match x");
+    return filter(x, cutOff.buffer(), sf, Q, chunkSize, type, backend);
 }
 
-template<ControlInput C>
-auto lowpass(C &&cutOff, double sf, double Q, std::size_t chunkSize) {
-    return filter(std::forward<C>(cutOff), sf, Q, chunkSize, Type::LowPass);
+template<Sample T>
+PackedBuffer<T> &filter_(PackedBuffer<T> &x, const PackedBuffer<T> &cutOff, double sf, double Q,
+                         std::size_t chunkSize, Type type,
+                         std::optional<Backend> backend = std::nullopt) {
+    if (cutOff.indices() != x.indices())
+        throw std::invalid_argument("vdsp::biquad: cutOff indices must match x");
+    return filter_(x, cutOff.buffer(), sf, Q, chunkSize, type, backend);
 }
 
-template<ControlInput C>
-auto highpass(C &&cutOff, double sf, double Q, std::size_t chunkSize) {
-    return filter(std::forward<C>(cutOff), sf, Q, chunkSize, Type::HighPass);
+template<Sample T>
+Buffer<T> lowpass(const Buffer<T> &x, const Buffer<T> &cutOff, double sf, double Q,
+                  std::size_t chunkSize, std::optional<Backend> backend = std::nullopt) {
+    return filter(x, cutOff, sf, Q, chunkSize, Type::LowPass, backend);
 }
 
-// Direct functional builders
-template<SignalInput In, ControlInput C>
-    requires CompatibleControl<In, C>
-auto filter(In &&x, C &&cutOff, double sf, double Q, std::size_t chunkSize, Type type) {
-    return filter(std::forward<C>(cutOff), sf, Q, chunkSize, type)(std::forward<In>(x));
+template<Sample T>
+Buffer<T> &lowpass_(Buffer<T> &x, const Buffer<T> &cutOff, double sf, double Q, std::size_t chunkSize,
+                    std::optional<Backend> backend = std::nullopt) {
+    return filter_(x, cutOff, sf, Q, chunkSize, Type::LowPass, backend);
 }
 
-template<SignalInput In, ControlInput C>
-    requires CompatibleControl<In, C>
-auto lowpass(In &&x, C &&cutOff, double sf, double Q, std::size_t chunkSize) {
-    return filter(std::forward<In>(x), std::forward<C>(cutOff), sf, Q, chunkSize, Type::LowPass);
+template<Sample T>
+PackedBuffer<T> lowpass(const PackedBuffer<T> &x, const Buffer<T> &cutOff, double sf, double Q,
+                        std::size_t chunkSize, std::optional<Backend> backend = std::nullopt) {
+    return filter(x, cutOff, sf, Q, chunkSize, Type::LowPass, backend);
 }
 
-template<SignalInput In, ControlInput C>
-    requires CompatibleControl<In, C>
-auto highpass(In &&x, C &&cutOff, double sf, double Q, std::size_t chunkSize) {
-    return filter(std::forward<In>(x), std::forward<C>(cutOff), sf, Q, chunkSize, Type::HighPass);
+template<Sample T>
+PackedBuffer<T> &lowpass_(PackedBuffer<T> &x, const Buffer<T> &cutOff, double sf, double Q,
+                          std::size_t chunkSize, std::optional<Backend> backend = std::nullopt) {
+    return filter_(x, cutOff, sf, Q, chunkSize, Type::LowPass, backend);
+}
+
+template<Sample T>
+PackedBuffer<T> lowpass(const PackedBuffer<T> &x, const PackedBuffer<T> &cutOff, double sf, double Q,
+                        std::size_t chunkSize, std::optional<Backend> backend = std::nullopt) {
+    if (cutOff.indices() != x.indices())
+        throw std::invalid_argument("vdsp::biquad: cutOff indices must match x");
+    return lowpass(x, cutOff.buffer(), sf, Q, chunkSize, backend);
+}
+
+template<Sample T>
+PackedBuffer<T> &lowpass_(PackedBuffer<T> &x, const PackedBuffer<T> &cutOff, double sf, double Q,
+                          std::size_t chunkSize, std::optional<Backend> backend = std::nullopt) {
+    if (cutOff.indices() != x.indices())
+        throw std::invalid_argument("vdsp::biquad: cutOff indices must match x");
+    return lowpass_(x, cutOff.buffer(), sf, Q, chunkSize, backend);
+}
+
+template<Sample T>
+Buffer<T> highpass(const Buffer<T> &x, const Buffer<T> &cutOff, double sf, double Q,
+                   std::size_t chunkSize, std::optional<Backend> backend = std::nullopt) {
+    return filter(x, cutOff, sf, Q, chunkSize, Type::HighPass, backend);
+}
+
+template<Sample T>
+Buffer<T> &highpass_(Buffer<T> &x, const Buffer<T> &cutOff, double sf, double Q, std::size_t chunkSize,
+                     std::optional<Backend> backend = std::nullopt) {
+    return filter_(x, cutOff, sf, Q, chunkSize, Type::HighPass, backend);
+}
+
+template<Sample T>
+PackedBuffer<T> highpass(const PackedBuffer<T> &x, const Buffer<T> &cutOff, double sf, double Q,
+                         std::size_t chunkSize, std::optional<Backend> backend = std::nullopt) {
+    return filter(x, cutOff, sf, Q, chunkSize, Type::HighPass, backend);
+}
+
+template<Sample T>
+PackedBuffer<T> &highpass_(PackedBuffer<T> &x, const Buffer<T> &cutOff, double sf, double Q,
+                           std::size_t chunkSize, std::optional<Backend> backend = std::nullopt) {
+    return filter_(x, cutOff, sf, Q, chunkSize, Type::HighPass, backend);
+}
+
+template<Sample T>
+PackedBuffer<T> highpass(const PackedBuffer<T> &x, const PackedBuffer<T> &cutOff, double sf, double Q,
+                         std::size_t chunkSize, std::optional<Backend> backend = std::nullopt) {
+    if (cutOff.indices() != x.indices())
+        throw std::invalid_argument("vdsp::biquad: cutOff indices must match x");
+    return highpass(x, cutOff.buffer(), sf, Q, chunkSize, backend);
+}
+
+template<Sample T>
+PackedBuffer<T> &highpass_(PackedBuffer<T> &x, const PackedBuffer<T> &cutOff, double sf, double Q,
+                           std::size_t chunkSize, std::optional<Backend> backend = std::nullopt) {
+    if (cutOff.indices() != x.indices())
+        throw std::invalid_argument("vdsp::biquad: cutOff indices must match x");
+    return highpass_(x, cutOff.buffer(), sf, Q, chunkSize, backend);
 }
 
 }  // namespace vdsp::biquad

@@ -1,5 +1,6 @@
 #pragma once
-#include <HalideRuntime.h>
+
+struct halide_device_interface_t;
 
 namespace vdsp {
 enum class Backend { Cpu, Metal, Cuda, OpenCL };

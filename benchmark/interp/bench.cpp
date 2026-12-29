@@ -73,7 +73,7 @@ void runFixed(const Case &c, Backend backend, double rate = audioRate) {
     for (int i = 0; i < c.inputLen; ++i) x[i] = static_cast<T>(dist(rng));
     upload(x, backend);
     const auto run = [&] {
-        return vdsp::interp::sinc(x, rate, static_cast<std::size_t>(c.taps), Padding::ZeroPad).eval(backend);
+        return vdsp::interp::sinc(x, rate, static_cast<std::size_t>(c.taps), Padding::ZeroPad, backend);
     };
     const auto outputs = run().size();
     const double ms = bestMs(run, outputs > 200000 ? 3 : 8);
@@ -107,7 +107,7 @@ void runSingle(const Case &c, Backend backend) {
     }
     upload(x, backend);
     const auto run = [&] {
-        return vdsp::interp::sinc(x, ratios, static_cast<std::size_t>(c.taps), Padding::ZeroPad).eval(backend);
+        return vdsp::interp::sinc(x, ratios, static_cast<std::size_t>(c.taps), Padding::ZeroPad, backend);
     };
     const auto outLen = run().size();
     const double ms = bestMs(run, c.inputLen > 200000 ? 3 : 8);
@@ -141,9 +141,9 @@ void runVarlen(int blocks, int blockLen, int taps, Backend backend, bool fixed =
 
     const auto batch = [&] {
         if (fixed) {
-            return (xb | vdsp::interp::sinc(audioRate, static_cast<std::size_t>(taps))).eval(backend);
+            return vdsp::interp::sinc(xb, audioRate, static_cast<std::size_t>(taps), Padding::ZeroPad, backend);
         }
-        return (xb | vdsp::interp::sinc(*rb, static_cast<std::size_t>(taps), Padding::ZeroPad)).eval(backend);
+        return vdsp::interp::sinc(xb, *rb, static_cast<std::size_t>(taps), Padding::ZeroPad, backend);
     };
     const auto totalOut = batch().size();
     const int reps = blocks >= 64 ? 3 : 8;
@@ -153,10 +153,10 @@ void runVarlen(int blocks, int blockLen, int taps, Backend backend, bool fixed =
             for (int c = 0; c < blocks; ++c) {
                 if (fixed)
                     (void)vdsp::interp::sinc(xs[c], audioRate, static_cast<std::size_t>(taps),
-                                             Padding::ZeroPad).eval(backend);
+                                             Padding::ZeroPad, backend);
                 else
                     (void)vdsp::interp::sinc(xs[c], rs[c], static_cast<std::size_t>(taps),
-                                             Padding::ZeroPad).eval(backend);
+                                             Padding::ZeroPad, backend);
             }
         },
         reps);
@@ -185,7 +185,7 @@ void compareFixedSoxr() {
     std::unique_ptr<soxr, decltype(&soxr_delete)> probe(
         soxr_create(n, m, 1, &status, &io, &quality, &runtime), soxr_delete);
     checkSoxr(status);
-    const auto runVdsp = [&] { return vdsp::interp::sinc(x, audioRate, 64).eval(); };
+    const auto runVdsp = [&] { return vdsp::interp::sinc(x, audioRate, 64); };
     const auto runSoxr = [&] {
         Buffer<T> y(m);
         std::size_t used = 0, made = 0;
@@ -228,7 +228,7 @@ void compareSoxr() {
         x[i] = static_cast<T>(tone(i));
         ratios[i] = static_cast<T>(rates[(i / block) % 2]);
     }
-    const auto runVdsp = [&] { return vdsp::interp::sinc(x, ratios, 64).eval(); };
+    const auto runVdsp = [&] { return vdsp::interp::sinc(x, ratios, 64); };
     const auto runSoxr = [&](bool report = false) {
         const auto io = soxr_io_spec(type, type);
         const auto quality = soxr_quality_spec(SOXR_HQ, SOXR_VR);

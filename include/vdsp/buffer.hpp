@@ -23,35 +23,13 @@ concept BufferElement = std::same_as<T, float> || std::same_as<T, double> ||
 template<typename T>
 concept Sample = std::same_as<T, float> || std::same_as<T, double>;
 
-template<typename S>
-concept ArithmeticScalar = std::is_arithmetic_v<std::remove_cv_t<S>> &&
-                           !std::same_as<std::remove_cv_t<S>, bool>;
-
-template<typename T, bool Packed>
-class BasicExpr;
-
-template<Sample T>
-using Expr = BasicExpr<T, false>;
-
-template<Sample T>
-using PackedExpr = BasicExpr<T, true>;
-
 template<BufferElement T> class Buffer;
 template<BufferElement T> class PackedBuffer;
 
 namespace detail {
-template<Sample T>
-void apply_scalar_inplace(Buffer<T> &dst, double value, std::uint8_t op);
-template<Sample T>
-void apply_packed_scalar_inplace(PackedBuffer<T> &dst, double value, std::uint8_t op);
-
-struct StageTag {};
 struct BufferStorage;
 void release_storage(BufferStorage *p) noexcept;
 }  // namespace detail
-
-template<typename S>
-concept PipeStage = std::derived_from<std::remove_cvref_t<S>, detail::StageTag>;
 
 // Nonempty, 1D, contiguous, zero-based buffer (size in [1, INT32_MAX]).
 template<BufferElement T>
@@ -78,47 +56,6 @@ public:
     Buffer(Buffer &&other) noexcept;
     Buffer &operator=(Buffer &&other) noexcept;
     ~Buffer() = default;
-
-    // Value assignment from single-sequence lazy expression (no implicit converting constructor).
-    Buffer &operator=(const BasicExpr<T, false> &expr) requires Sample<T>;
-
-    // Explicit in-place pipe chain (compile-time restricted to length-preserving stages; zero reallocation).
-    template<PipeStage Stage>
-        requires Sample<T> && std::remove_cvref_t<Stage>::preserves_length &&
-                 std::invocable<Stage, Buffer &>
-    Buffer &operator|=(Stage &&stage);
-
-    // Explicit in-place compound arithmetic (zero reallocation).
-    template<ArithmeticScalar S>
-    Buffer &operator+=(S s) requires Sample<T> {
-        detail::apply_scalar_inplace(*this, static_cast<double>(s), 0);
-        return *this;
-    }
-    template<ArithmeticScalar S>
-    Buffer &operator-=(S s) requires Sample<T> {
-        detail::apply_scalar_inplace(*this, static_cast<double>(s), 1);
-        return *this;
-    }
-    template<ArithmeticScalar S>
-    Buffer &operator*=(S s) requires Sample<T> {
-        detail::apply_scalar_inplace(*this, static_cast<double>(s), 2);
-        return *this;
-    }
-    template<ArithmeticScalar S>
-    Buffer &operator/=(S s) requires Sample<T> {
-        detail::apply_scalar_inplace(*this, static_cast<double>(s), 3);
-        return *this;
-    }
-
-    Buffer &operator+=(const Buffer &rhs) requires Sample<T>;
-    Buffer &operator-=(const Buffer &rhs) requires Sample<T>;
-    Buffer &operator*=(const Buffer &rhs) requires Sample<T>;
-    Buffer &operator/=(const Buffer &rhs) requires Sample<T>;
-
-    Buffer &operator+=(const BasicExpr<T, false> &rhs) requires Sample<T>;
-    Buffer &operator-=(const BasicExpr<T, false> &rhs) requires Sample<T>;
-    Buffer &operator*=(const BasicExpr<T, false> &rhs) requires Sample<T>;
-    Buffer &operator/=(const BasicExpr<T, false> &rhs) requires Sample<T>;
 
     std::size_t size() const noexcept { return size_; }
     T *data() noexcept { return data_; }
@@ -192,47 +129,6 @@ public:
         indices_ = std::move(other.indices_);
         return *this;
     }
-
-    // Value assignment from packed lazy expression.
-    PackedBuffer &operator=(const BasicExpr<T, true> &expr) requires Sample<T>;
-
-    // Explicit in-place pipe chain (compile-time restricted to length-preserving stages; zero reallocation).
-    template<PipeStage Stage>
-        requires Sample<T> && std::remove_cvref_t<Stage>::preserves_length &&
-                 std::invocable<Stage, PackedBuffer &>
-    PackedBuffer &operator|=(Stage &&stage);
-
-    // Explicit in-place compound arithmetic (zero reallocation; validates matching indices).
-    template<ArithmeticScalar S>
-    PackedBuffer &operator+=(S s) requires Sample<T> {
-        detail::apply_packed_scalar_inplace(*this, static_cast<double>(s), 0);
-        return *this;
-    }
-    template<ArithmeticScalar S>
-    PackedBuffer &operator-=(S s) requires Sample<T> {
-        detail::apply_packed_scalar_inplace(*this, static_cast<double>(s), 1);
-        return *this;
-    }
-    template<ArithmeticScalar S>
-    PackedBuffer &operator*=(S s) requires Sample<T> {
-        detail::apply_packed_scalar_inplace(*this, static_cast<double>(s), 2);
-        return *this;
-    }
-    template<ArithmeticScalar S>
-    PackedBuffer &operator/=(S s) requires Sample<T> {
-        detail::apply_packed_scalar_inplace(*this, static_cast<double>(s), 3);
-        return *this;
-    }
-
-    PackedBuffer &operator+=(const PackedBuffer &rhs) requires Sample<T>;
-    PackedBuffer &operator-=(const PackedBuffer &rhs) requires Sample<T>;
-    PackedBuffer &operator*=(const PackedBuffer &rhs) requires Sample<T>;
-    PackedBuffer &operator/=(const PackedBuffer &rhs) requires Sample<T>;
-
-    PackedBuffer &operator+=(const BasicExpr<T, true> &rhs) requires Sample<T>;
-    PackedBuffer &operator-=(const BasicExpr<T, true> &rhs) requires Sample<T>;
-    PackedBuffer &operator*=(const BasicExpr<T, true> &rhs) requires Sample<T>;
-    PackedBuffer &operator/=(const BasicExpr<T, true> &rhs) requires Sample<T>;
 
     // Unpack sequences: copy independent zero-based buffers when inplace = false (default);
     // return zero-copy cropped sub-buffer views sharing storage when inplace = true.

@@ -51,10 +51,6 @@ struct BufferStorage {
         return rootOffset == 0 && halide.dim(0).extent() == rootExtent;
     }
 
-    bool is_uniquely_owned() const noexcept {
-        return !nonOwningExternal && root.use_count() == 1 && is_full_view();
-    }
-
     // Read flags into a local descriptor. Concurrent evaluations must never
     // write flags or initialize a lazy device refcount on a shared input.
     halide_buffer_t descriptor() const {
@@ -86,21 +82,6 @@ struct BufferStorage {
         return Buffer<T>(data, size, storage);
     }
 
-    // Non-owning read-only view over an existing BufferStorage for internal executor dispatch.
-    // The caller must guarantee the referenced BufferStorage outlives the returned Buffer<T>
-    // and never escapes execute_plan.
-    template<BufferElement T>
-    static Buffer<T> wrap_borrowed(const BufferStorage *storage) noexcept {
-        Buffer<T> buf(nullptr, 0, nullptr);
-        if (!storage) return buf;
-        auto *mut = const_cast<BufferStorage *>(storage);
-        buf.data_ = reinterpret_cast<T *>(mut->halide.data());
-        buf.size_ = static_cast<std::size_t>(mut->halide.dim(0).extent());
-        buf.storage_ = std::unique_ptr<BufferStorage, void (*)(BufferStorage *)>(
-            mut, [](BufferStorage *) noexcept {});
-        return buf;
-    }
-
     template<BufferElement T>
     static Buffer<T> make_empty() noexcept {
         return Buffer<T>(nullptr, 0, nullptr);
@@ -125,16 +106,6 @@ struct BufferStorage {
         storage->rootDeviceId = storage->root->deviceId;
         storage->nonOwningExternal = false;
         return Buffer<T>(data, static_cast<std::size_t>(extent), storage);
-    }
-
-    template<BufferElement T>
-    static PackedBuffer<T> make_packed(Buffer<T> &&buf, std::vector<std::size_t> &&indices) {
-        return PackedBuffer<T>(std::move(buf), std::move(indices));
-    }
-
-    template<BufferElement T>
-    static void set_packed_indices(PackedBuffer<T> &pb, std::vector<std::size_t> indices) noexcept {
-        pb.indices_ = std::move(indices);
     }
 };
 

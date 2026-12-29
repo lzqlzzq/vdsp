@@ -1,17 +1,12 @@
 #include "farrow.hpp"
-#include "op.hpp"
+#include "runtime/operator.hpp"
 #include "polyphase.hpp"
 #include "buffer/buffer_storage.hpp"
 #include "runtime/runtime.hpp"
 #include "utils/divider.hpp"
 #include "utils/validation.hpp"
 #include "vdsp/interp.hpp"
-#if VDSP_USE_JIT
-#include "pipeline.hpp"
-#include "runtime/jit.hpp"
-#else
 #include "interp_kernels.hpp"
-#endif
 
 #include <algorithm>
 #include <cmath>
@@ -26,6 +21,17 @@
 #include <vector>
 
 namespace vdsp::detail {
+
+struct InterpSincParams {
+    double ratio = 0.0;
+    const BufferStorage *ratios = nullptr;
+    std::size_t taps = 0;
+    int padding = 0;
+    bool hasRatioBuffer = false;
+    std::span<const std::size_t> outIndices{};
+    std::int32_t outLen = 0;
+};
+
 
 namespace {
 using Halide::Runtime::Buffer;
@@ -267,37 +273,25 @@ Buffer<T> makeArgBuffer(std::vector<T> &data, Backend backend) {
     return owned;
 }
 
-#if VDSP_USE_JIT
-runtime::JitCache<std::tuple<Mode, bool, int>> interpCache;
-#endif
-
 template<Mode Kind, bool Varlen, typename T>
 void enqueue_interp(vdsp::Buffer<T> &out, const vdsp::Buffer<T> &x, int32_t taps, int32_t padMode,
-                    int32_t count, HostScratch<T> &grid, Backend backend, ExecutionFrame &frame,
+                    int32_t count, HostScratch<T> &grid, Backend backend, runtime::ExecutionScope &frame,
                     const FixedClock *clock = nullptr) {
     constexpr const char *op = Varlen ? kPackedOp : kSingleOp;
     auto xHalide = x.storage()->template to_typed<T>();
-#if VDSP_USE_JIT
-    const auto fn = interpCache.get(op, backend, {Kind, Varlen, xHalide.type().bits},
-                                    [](const auto &target) {
-                                        return impl::compilePipeline(target, Halide::type_of<T>(),
-                                                                     Kind, Varlen);
-                                    });
-#else
     const auto fn = [&] {
         if constexpr (Kind == Mode::Table) {
             if constexpr (Varlen)
-                return generated::interp_table_varlen(backend, xHalide.type());
+                return generated::interp_table_varlen<T>(backend);
             else
-                return generated::interp_table(backend, xHalide.type());
+                return generated::interp_table<T>(backend);
         } else {
             if constexpr (Varlen)
-                return generated::interp_farrow_varlen(backend, xHalide.type());
+                return generated::interp_farrow_varlen<T>(backend);
             else
-                return generated::interp_farrow(backend, xHalide.type());
+                return generated::interp_farrow<T>(backend);
         }
     }();
-#endif
 
     const bool allocateOut = (out.storage() == nullptr);
     Buffer<T> outHalide = allocateOut ? Buffer<T>(count) : out.storage()->template to_typed<T>();
@@ -352,7 +346,7 @@ void enqueue_interp(vdsp::Buffer<T> &out, const vdsp::Buffer<T> &x, int32_t taps
 }  // namespace
 
 template<Sample T>
-std::int32_t InterpSincOp::plan_single(Backend backend, std::int32_t inLen,
+std::int32_t plan_single(Backend backend, std::int32_t inLen,
                                        const InterpSincParams &params) {
     if (!backend_enabled(backend) || (backend != Backend::Cpu && !std::is_same_v<T, float>)) {
         invalid(kSingleOp, "GPU supports float only; select CPU for double");
@@ -370,7 +364,7 @@ std::int32_t InterpSincOp::plan_single(Backend backend, std::int32_t inLen,
 }
 
 template<Sample T>
-std::int32_t InterpSincOp::plan_packed(Backend backend, std::int32_t inLen,
+std::int32_t plan_packed(Backend backend, std::int32_t inLen,
                                        std::span<const std::size_t> inIndices,
                                        const InterpSincParams &params,
                                        std::vector<std::size_t> &outIndices) {
@@ -410,8 +404,8 @@ std::int32_t InterpSincOp::plan_packed(Backend backend, std::int32_t inLen,
 }
 
 template<Sample T>
-void InterpSincOp::run_single(Backend backend, vdsp::Buffer<T> &out, const vdsp::Buffer<T> &in,
-                              const InterpSincParams &params, ExecutionFrame &frame) const {
+void run_single(Backend backend, vdsp::Buffer<T> &out, const vdsp::Buffer<T> &in,
+                              const InterpSincParams &params, runtime::ExecutionScope &frame) {
     const int32_t n = static_cast<int32_t>(in.size());
     const int32_t taps = static_cast<int32_t>(params.taps);
     const int32_t padMode = static_cast<int32_t>(params.padding);
@@ -437,9 +431,9 @@ void InterpSincOp::run_single(Backend backend, vdsp::Buffer<T> &out, const vdsp:
 }
 
 template<Sample T>
-void InterpSincOp::run_packed(Backend backend, vdsp::Buffer<T> &out, const vdsp::Buffer<T> &in,
+void run_packed(Backend backend, vdsp::Buffer<T> &out, const vdsp::Buffer<T> &in,
                               std::span<const std::size_t> inIndices,
-                              const InterpSincParams &params, ExecutionFrame &frame) const {
+                              const InterpSincParams &params, runtime::ExecutionScope &frame) {
     const auto outIndices = params.outIndices;
     const int32_t n = static_cast<int32_t>(in.size());
     const int32_t taps = static_cast<int32_t>(params.taps);
@@ -487,101 +481,111 @@ void InterpSincOp::run_packed(Backend backend, vdsp::Buffer<T> &out, const vdsp:
     }
 }
 
-namespace {
 
 template<Sample T>
-class SincInterpPrimitive final : public Primitive<T> {
-public:
-    SincInterpPrimitive(std::optional<ControlRef<T>> ratios, double fixedRatio,
-                        std::size_t taps, vdsp::interp::Padding padding)
-        : ratios_(std::move(ratios)), fixedRatio_(fixedRatio), taps_(taps), padding_(padding) {}
-
-    bool aliases_control(const BufferStorage *dst) const noexcept override {
-        return ratios_ && buffers_alias(ratios_->storage(), dst);
+vdsp::Buffer<T> resample(const vdsp::Buffer<T> &x, std::span<const std::size_t> indices,
+                         InterpSincParams params, std::optional<Backend> backend,
+                         std::vector<std::size_t> &outIndices, vdsp::Buffer<T> *dst,
+                         std::span<const std::size_t> dstIndices) {
+    const auto active = runtime::resolve(kSingleOp, x, backend);
+    const auto length = static_cast<int32_t>(x.size());
+    if (indices.size() > 1) {
+        params.outLen = plan_packed<T>(active, length, indices, params, outIndices);
+    } else {
+        params.outLen = plan_single<T>(active, length, params);
+        if (!indices.empty()) outIndices.push_back(0);
     }
-
-    NodePlan plan(Backend backend, std::span<const ClockDomain> inputs) const override {
-        const auto &in = inputs.front();
-        if (ratios_) {
-            const auto *idx = ratios_->indices();
-            if (idx && !std::ranges::equal(*idx, in.indices)) {
-                invalid("interp", "packed ratios indices must match signal indices");
-            }
-        }
-        NodePlan result;
-        if (in.packed && in.indices.size() > 1) {
-            result.outLen = InterpSincOp::plan_packed<T>(backend, in.length, in.indices,
-                                                         params(), result.outIndices);
-        } else {
-            result.outLen = InterpSincOp::plan_single<T>(backend, in.length, params());
-            if (in.packed) result.borrowedIndices = in.indices;
-        }
-        return result;
+    params.outIndices = outIndices;
+    if (dst) {
+        if (dst->size() != static_cast<std::size_t>(params.outLen) ||
+            !std::ranges::equal(dstIndices, outIndices))
+            invalid(kSingleOp, "destination size or indices do not match the output clock");
+        runtime::require_destination(kSingleOp, active, dst->storage());
     }
-
-private:
-    const std::optional<ControlRef<T>> ratios_;
-    const double fixedRatio_;
-    const std::size_t taps_;
-    const vdsp::interp::Padding padding_;
-
-    InterpSincParams params() const noexcept {
-        return {fixedRatio_, ratios_ ? ratios_->storage() : nullptr, taps_,
-                static_cast<int>(padding_), ratios_.has_value()};
-    }
-
-    InterpSincParams planned_params(const NodePlan &plan) const noexcept {
-        auto p = params();
-        p.outLen = plan.outLen;
-        p.outIndices = plan.indices();
-        return p;
-    }
-
-    void eval_single(Backend backend, SignalBuffers<T> inputs, const NodePlan &plan,
-                     vdsp::Buffer<T> &out, ExecutionFrame &frame) const override {
-        InterpSincOp{}.run_single(backend, out, *inputs[0], planned_params(plan), frame);
-    }
-
-    void eval_packed(Backend backend, SignalBuffers<T> inputs, std::span<const ClockDomain> domains,
-                     const NodePlan &plan, vdsp::Buffer<T> &out, ExecutionFrame &frame) const override {
-        InterpSincOp{}.run_packed(backend, out, *inputs[0], domains[0].indices,
-                                  planned_params(plan), frame);
-    }
-};
-
-}  // namespace
+    const bool reuse = dst && !buffers_alias(dst->storage(), x.storage()) &&
+                       !buffers_alias(dst->storage(), params.ratios);
+    auto out = BufferStorage::make_empty<T>();
+    auto &target = reuse ? *dst : out;
+    runtime::ExecutionScope scope(active);
+    if (indices.size() > 1) run_packed(active, target, x, indices, params, scope);
+    else run_single(active, target, x, params, scope);
+    scope.sync(kSingleOp, target.storage()->halide.raw_buffer());
+    if (dst && !reuse) runtime::copy_back(kSingleOp, active, *dst, out);
+    return out;
+}
 }  // namespace vdsp::detail
 
-namespace vdsp::interp::detail {
-
-template<Sample T, bool Packed>
-BasicExpr<T, Packed> make_sinc_fixed_expr(BasicExpr<T, Packed> in, double ratio,
-                                         std::size_t taps, Padding padding) {
-    return vdsp::detail::make_prim_node<T, Packed>(
-        vdsp::detail::SincInterpPrimitive<T>(std::nullopt, ratio, taps, padding), in);
-}
-
-template<Sample T, bool Packed>
-BasicExpr<T, Packed> make_sinc_var_expr(BasicExpr<T, Packed> in, ControlRef<T> ratios,
-                                       std::size_t taps, Padding padding) {
-    return vdsp::detail::make_prim_node<T, Packed>(
-        vdsp::detail::SincInterpPrimitive<T>(std::move(ratios), 0.0, taps, padding), in);
-}
-
-#define VDSP_INSTANTIATE_SINC(T, P)                                                          \
-    template BasicExpr<T, P> make_sinc_fixed_expr(BasicExpr<T, P>, double, std::size_t, Padding); \
-    template BasicExpr<T, P> make_sinc_var_expr(BasicExpr<T, P>, ControlRef<T>, std::size_t, Padding);
-
-VDSP_INSTANTIATE_SINC(float, false)
-VDSP_INSTANTIATE_SINC(float, true)
-VDSP_INSTANTIATE_SINC(double, false)
-VDSP_INSTANTIATE_SINC(double, true)
-
-#undef VDSP_INSTANTIATE_SINC
-
-}  // namespace vdsp::interp::detail
-
 namespace vdsp::interp {
+template<Sample T>
+Buffer<T> sinc(const Buffer<T> &x, double ratio, std::size_t taps, Padding padding, std::optional<Backend> backend) {
+    std::vector<std::size_t> indices;
+    return vdsp::detail::resample<T>(x, {}, {ratio, nullptr, taps, static_cast<int>(padding), false}, backend, indices, nullptr, {});
+}
+
+template<Sample T>
+Buffer<T> sinc(const Buffer<T> &x, const Buffer<T> &ratios, std::size_t taps, Padding padding, std::optional<Backend> backend) {
+    std::vector<std::size_t> indices;
+    return vdsp::detail::resample<T>(x, {}, {0.0, ratios.storage(), taps, static_cast<int>(padding), true}, backend, indices, nullptr, {});
+}
+
+template<Sample T>
+Buffer<T> &sinc_into(Buffer<T> &dst, const Buffer<T> &x, double ratio, std::size_t taps, Padding padding, std::optional<Backend> backend) {
+    std::vector<std::size_t> indices;
+    vdsp::detail::resample<T>(x, {}, {ratio, nullptr, taps, static_cast<int>(padding), false}, backend, indices, &dst, {});
+    return dst;
+}
+
+template<Sample T>
+Buffer<T> &sinc_into(Buffer<T> &dst, const Buffer<T> &x, const Buffer<T> &ratios, std::size_t taps, Padding padding, std::optional<Backend> backend) {
+    std::vector<std::size_t> indices;
+    vdsp::detail::resample<T>(x, {}, {0.0, ratios.storage(), taps, static_cast<int>(padding), true}, backend, indices, &dst, {});
+    return dst;
+}
+
+template<Sample T>
+PackedBuffer<T> sinc(const PackedBuffer<T> &x, double ratio, std::size_t taps, Padding padding, std::optional<Backend> backend) {
+    std::vector<std::size_t> indices;
+    auto samples = vdsp::detail::resample<T>(x.buffer(), x.indices(), {ratio, nullptr, taps, static_cast<int>(padding), false}, backend, indices, nullptr, {});
+    return PackedBuffer<T>(std::move(samples), std::move(indices));
+}
+
+template<Sample T>
+PackedBuffer<T> sinc(const PackedBuffer<T> &x, const Buffer<T> &ratios, std::size_t taps, Padding padding, std::optional<Backend> backend) {
+    std::vector<std::size_t> indices;
+    auto samples = vdsp::detail::resample<T>(x.buffer(), x.indices(), {0.0, ratios.storage(), taps, static_cast<int>(padding), true}, backend, indices, nullptr, {});
+    return PackedBuffer<T>(std::move(samples), std::move(indices));
+}
+
+template<Sample T>
+PackedBuffer<T> &sinc_into(PackedBuffer<T> &dst, const PackedBuffer<T> &x, double ratio, std::size_t taps, Padding padding, std::optional<Backend> backend) {
+    std::vector<std::size_t> indices;
+    vdsp::detail::resample<T>(x.buffer(), x.indices(), {ratio, nullptr, taps, static_cast<int>(padding), false}, backend, indices, &dst.buffer(), dst.indices());
+    return dst;
+}
+
+template<Sample T>
+PackedBuffer<T> &sinc_into(PackedBuffer<T> &dst, const PackedBuffer<T> &x, const Buffer<T> &ratios, std::size_t taps, Padding padding, std::optional<Backend> backend) {
+    std::vector<std::size_t> indices;
+    vdsp::detail::resample<T>(x.buffer(), x.indices(), {0.0, ratios.storage(), taps, static_cast<int>(padding), true}, backend, indices, &dst.buffer(), dst.indices());
+    return dst;
+}
+
+template Buffer<float> sinc(const Buffer<float> &, double, std::size_t, Padding, std::optional<Backend>);
+template Buffer<double> sinc(const Buffer<double> &, double, std::size_t, Padding, std::optional<Backend>);
+template Buffer<float> sinc(const Buffer<float> &, const Buffer<float> &, std::size_t, Padding, std::optional<Backend>);
+template Buffer<double> sinc(const Buffer<double> &, const Buffer<double> &, std::size_t, Padding, std::optional<Backend>);
+template Buffer<float> &sinc_into(Buffer<float> &, const Buffer<float> &, double, std::size_t, Padding, std::optional<Backend>);
+template Buffer<double> &sinc_into(Buffer<double> &, const Buffer<double> &, double, std::size_t, Padding, std::optional<Backend>);
+template Buffer<float> &sinc_into(Buffer<float> &, const Buffer<float> &, const Buffer<float> &, std::size_t, Padding, std::optional<Backend>);
+template Buffer<double> &sinc_into(Buffer<double> &, const Buffer<double> &, const Buffer<double> &, std::size_t, Padding, std::optional<Backend>);
+template PackedBuffer<float> sinc(const PackedBuffer<float> &, double, std::size_t, Padding, std::optional<Backend>);
+template PackedBuffer<double> sinc(const PackedBuffer<double> &, double, std::size_t, Padding, std::optional<Backend>);
+template PackedBuffer<float> sinc(const PackedBuffer<float> &, const Buffer<float> &, std::size_t, Padding, std::optional<Backend>);
+template PackedBuffer<double> sinc(const PackedBuffer<double> &, const Buffer<double> &, std::size_t, Padding, std::optional<Backend>);
+template PackedBuffer<float> &sinc_into(PackedBuffer<float> &, const PackedBuffer<float> &, double, std::size_t, Padding, std::optional<Backend>);
+template PackedBuffer<double> &sinc_into(PackedBuffer<double> &, const PackedBuffer<double> &, double, std::size_t, Padding, std::optional<Backend>);
+template PackedBuffer<float> &sinc_into(PackedBuffer<float> &, const PackedBuffer<float> &, const Buffer<float> &, std::size_t, Padding, std::optional<Backend>);
+template PackedBuffer<double> &sinc_into(PackedBuffer<double> &, const PackedBuffer<double> &, const Buffer<double> &, std::size_t, Padding, std::optional<Backend>);
 
 std::size_t calc_output_length(std::size_t inputLength, double ratio) {
     return static_cast<std::size_t>(

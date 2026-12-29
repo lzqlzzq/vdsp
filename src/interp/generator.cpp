@@ -1,7 +1,7 @@
 #include "pipeline.hpp"
 
 namespace {
-namespace interp = vdsp::detail::interp;
+namespace interp = vdsp::halide::interp;
 using interp::Mode;
 
 class InterpGenerator : public Halide::Generator<InterpGenerator> {

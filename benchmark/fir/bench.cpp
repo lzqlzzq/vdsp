@@ -25,15 +25,15 @@ int main() {
             cut[i] = varying ? 1000.f + static_cast<float>(i % 1500) : 2000.f;
         for (int k : {31, 127}) {
             std::cout << "varying=" << varying << "\n";
-            double single = measure("single", k, [&] { (void)lowpass(x, cut, 48000, k, length).eval(); });
-            double batch = measure("packed", k, [&] { (void)lowpass(px, cut, 48000, k, length).eval(); });
+            double single = measure("single", k, [&] { (void)lowpass(x, cut, 48000, k, length); });
+            double batch = measure("packed", k, [&] { (void)lowpass(px, cut, 48000, k, length); });
             double loop = measure("loop", k, [&] {
                 for (size_t j = 0; j < starts.size(); ++j)
-                    (void)lowpass(inputs[j], cuts[j], 48000, k, length).eval();
+                    (void)lowpass(inputs[j], cuts[j], 48000, k, length);
             });
             auto ref =
                 reference::filter(x, cut, cut, 0, k, length, Window::Kaiser, Boundary::Causal, starts);
-            auto y = lowpass(px, cut, 48000, k, length).eval();
+            auto y = lowpass(px, cut, 48000, k, length);
             long double error = 0;
             for (int i = 0; i < n; ++i) {
                 const auto err = std::abs(ref[i] - y.buffer()[i]);
