@@ -7,8 +7,9 @@ both single sequences (`vdsp::Buffer<T>`) and packed variable-length batches
 
 Use AOT compilation for production packages and JIT compilation for development.
 Both modes expose the same C++20 API and the same CMake target, `vdsp::vdsp`.
-GPU builds always include CPU support. The runtime API needs no Halide compiler headers.
-Use the optional Halide headers to build custom fused pipelines.
+GPU builds always include CPU support. The umbrella header includes no Halide headers.
+For custom pipelines, include [`<vdsp/pipeline.hpp>`](include/vdsp/pipeline.hpp).
+Pass a selector from `vdsp::kernels` to `vdsp::run_pipeline`.
 
 ## Build and Test
 
@@ -52,14 +53,16 @@ are skipped in CTest (`exit 77`).
 ## Usage and Documentation
 
 Include `<vdsp/vdsp.hpp>` (or individual headers from [`include/vdsp/`](include/vdsp/)).
-Each function infers the backend from the signal. Pass a final `vdsp::Backend`
+The [buffer concepts](docs/buffer.md) describe the supported combinations.
+Use a `Signal` for the input and a `CompatibleBuffer` for each control.
+Each direct operator infers the backend from the signal. Pass a final `vdsp::Backend`
 to select it explicitly. Upload GPU signals before use. Keep cutoff and ratio
 buffers current on the host.
 
 - [Documentation index](docs/README.md)
 - [Runtime, backend residency, and device transfers](docs/runtime.md)
 - [Buffer and PackedBuffer storage, packing, and zero-copy views](docs/buffer.md)
-- [Build and invoke fused Halide pipelines](docs/pipelines.md)
+- [Build and run fused Halide pipelines](docs/pipelines.md)
 - [Operator contracts, accuracy limits, and benchmarks](docs/operators/)
 - [Runnable CPU, GPU, and batch examples](example/)
 - [Architecture, verification, and Git workflow](CONTRIBUTING.md)

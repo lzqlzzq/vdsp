@@ -1,5 +1,5 @@
 add_executable(runtime_test execution.cpp)
-target_include_directories(runtime_test PRIVATE ${PROJECT_BINARY_DIR}/src/biquad/generated)
+target_include_directories(runtime_test PRIVATE ${PROJECT_BINARY_DIR}/src/ops/biquad/generated)
 target_include_directories(runtime_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_compile_definitions(runtime_test PRIVATE VDSP_USE_JIT=$<STREQUAL:${VDSP_COMPILATION},JIT>)
 target_link_libraries(runtime_test PRIVATE vdsp::vdsp Threads::Threads)

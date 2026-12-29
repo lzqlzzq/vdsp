@@ -1,5 +1,5 @@
 #pragma once
-#include "runtime.hpp"
+#include "core/runtime/runtime.hpp"
 #include <Halide.h>
 
 namespace vdsp::runtime {

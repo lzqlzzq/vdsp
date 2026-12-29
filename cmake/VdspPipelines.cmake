@@ -30,16 +30,100 @@ function(vdsp_add_pipeline target)
     set(header "${dir}/${name}_kernels.hpp")
     file(WRITE "${header}" "#pragma once\n#include <vdsp/backend.hpp>\n#include <HalideRuntime.h>\n#include <stdexcept>\n#include <type_traits>\n")
     if(VDSP_COMPILATION STREQUAL "JIT")
+        file(WRITE "${dir}/vdsp_jit_support.hpp" [=[
+#ifndef VDSP_JIT_SUPPORT_HPP
+#define VDSP_JIT_SUPPORT_HPP
+
+#include "vdsp/backend.hpp"
+#include <Halide.h>
+#include <map>
+#include <mutex>
+#include <stdexcept>
+
+namespace vdsp::runtime {
+inline Halide::Target generator_target(Backend backend) {
+    if (!backend_enabled(backend)) throw std::invalid_argument("vdsp: backend not built");
+    auto target = Halide::get_host_target();
+    switch (backend) {
+    case Backend::Cpu:
+        break;
+    case Backend::Metal:
+        target.set_feature(Halide::Target::Metal);
+        break;
+    case Backend::Cuda:
+        target.set_feature(Halide::Target::CUDA);
+        break;
+    case Backend::OpenCL:
+        target.set_feature(Halide::Target::OpenCL);
+        break;
+    }
+    return target;
+}
+
+// Keep a separate slot for each generated variant and C++ sample type.
+class JitGeneratorSlot {
+    std::mutex mutex_;
+    std::map<Backend, Halide::Callable> entries_;
+
+public:
+    const Halide::Callable &get(Backend backend, const char *name,
+                                const Halide::GeneratorParamsMap &params) {
+        std::lock_guard lock(mutex_);
+        if (auto it = entries_.find(backend); it != entries_.end()) return it->second;
+        try {
+            Halide::GeneratorContext context(generator_target(backend));
+            auto gen = Halide::Internal::GeneratorRegistry::create(name, context);
+            if (!gen) throw std::runtime_error(std::string("vdsp: unknown generator ") + name);
+            gen->set_generatorparam_values(params);
+            auto fn = gen->compile_to_callable();
+            return entries_.emplace(backend, std::move(fn)).first->second;
+        } catch (const Halide::Error &e) {
+            throw std::runtime_error(std::string("vdsp: JIT compilation failed for ") + name + ": " +
+                                     e.what());
+        }
+    }
+};
+
+// Adapt the opaque invocation context to the Halide callable ABI.
+struct JitKernel {
+    const Halide::Callable &fn;
+
+    template<typename... Args> int operator()(void *context, Args... args) const {
+        try {
+#ifdef VDSP_EXTERNAL_JIT
+            // The installed AOT library uses a different runtime and context ABI.
+            (void)context;
+            return fn(args...);
+#else
+            return fn(static_cast<Halide::JITUserContext *>(context), args...);
+#endif
+        } catch (const Halide::Error &e) {
+            throw std::runtime_error(std::string("vdsp: JIT execution failed: ") + e.what());
+        }
+    }
+};
+}  // namespace vdsp::runtime
+#endif
+]=])
         list(POP_FRONT arg_SOURCES source)
         get_filename_component(source "${source}" ABSOLUTE)
-        set(wrapper "${dir}/${name}_jit_gen.cpp")
-        file(WRITE "${wrapper}" "#include \"${source}\"\nnamespace vdsp::generated { void anchor_${name}() {} }\n")
-        target_sources(${target} PRIVATE "${wrapper}" ${arg_SOURCES})
+        set(definition "namespace vdsp::kernels::detail { void anchor_${name}() {} }\n")
+        get_target_property(target_type ${target} TYPE)
+        if(target_type STREQUAL "STATIC_LIBRARY")
+            # Keep the registration and its referenced anchor in the same archive member.
+            set(wrapper "${dir}/${name}_jit_gen.cpp")
+            file(WRITE "${wrapper}" "#include \"${source}\"\n${definition}")
+            target_sources(${target} PRIVATE "${wrapper}" ${arg_SOURCES})
+        else()
+            set(anchor "${dir}/${name}_jit_anchor.cpp")
+            file(WRITE "${anchor}" "${definition}")
+            target_sources(${target} PRIVATE "${source}" "${anchor}" ${arg_SOURCES})
+        endif()
         target_link_libraries(${target} PRIVATE Halide::Halide)
         if(DEFINED vdsp_COMPILATION)
             target_compile_definitions(${target} PRIVATE VDSP_EXTERNAL_JIT)
         endif()
-        file(APPEND "${header}" "#include <vdsp/halide/jit.hpp>\nnamespace vdsp::generated { void anchor_${name}(); }\n")
+        file(APPEND "${header}" "#include \"vdsp_jit_support.hpp\"\nnamespace vdsp::kernels::detail { void anchor_${name}(); }\n")
     elseif(VDSP_COMPILATION STREQUAL "AOT")
         add_halide_generator(${name}_generator SOURCES ${arg_SOURCES})
         target_compile_features(${name}_generator PRIVATE cxx_std_20)
@@ -134,12 +218,12 @@ function(vdsp_add_pipeline_variant target operator variant)
     endforeach()
     set(fn "${operator}_${variant}")
     set(error "    throw std::invalid_argument(\"vdsp::${operator}: unsupported backend/type for ${variant}\");\n")
-    file(APPEND "${header}" "${includes}namespace vdsp::generated {\n")
+    file(APPEND "${header}" "${includes}namespace vdsp::kernels {\n")
     if(VDSP_COMPILATION STREQUAL "JIT")
-        file(APPEND "${header}" "template<typename SampleT>\ninline runtime::JitKernel ${fn}(Backend backend) {\n    anchor_${operator}();\n    static runtime::JitGeneratorSlot slot;\n${typed_cases}${error}}\n")
+        file(APPEND "${header}" "template<typename SampleT>\ninline runtime::JitKernel ${fn}(Backend backend) {\n    detail::anchor_${operator}();\n    static runtime::JitGeneratorSlot slot;\n${typed_cases}${error}}\n")
     else()
         file(APPEND "${header}" "inline auto ${fn}(Backend backend, halide_type_t type) -> decltype(&${first_kernel}) {\n${cases}${error}}\n")
         file(APPEND "${header}" "template<typename SampleT>\ninline auto ${fn}(Backend backend) {\n    return ${fn}(backend, halide_type_of<SampleT>());\n}\n")
     endif()
-    file(APPEND "${header}" "}  // namespace vdsp::generated\n")
+    file(APPEND "${header}" "}  // namespace vdsp::kernels\n")
 endfunction()

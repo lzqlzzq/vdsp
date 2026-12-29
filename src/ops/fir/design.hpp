@@ -14,10 +14,10 @@ namespace vdsp::fir {
 namespace {
 using std::numbers::pi;
 using Frequencies = std::pair<double, double>;
-using detail::Response;
+enum class Response { Low, High, Pass, Stop };
 
 // Use the binary64 range reduction and split log(2) from biquad.
-inline double fastLog(double x, int offset = 0) {
+inline double fast_log_f64(double x, int offset = 0) {
     auto bits = std::bit_cast<uint64_t>(std::max(x, 1e-30)) + uint64_t{0x95f619980c433};
     double e = int(bits >> 52) - 1023 + offset;
     double m = std::bit_cast<double>((bits & uint64_t{0xfffffffffffff}) + uint64_t{0x3fe6a09e667f3bcd});
@@ -26,8 +26,11 @@ inline double fastLog(double x, int offset = 0) {
     double odd = (1. / 3 + w2 * (1. / 7)) + w4 * (1. / 11 + w2 * (1. / 15)) + w8 * (1. / 19);
     return (e * 0x1.62e42fefa0000p-1 + e * 0x1.cf79abc9e3b3ap-40) + 2 * u * (even + w * odd);
 }
-template <Sample T>
-double mean(const T *data, int n) {
+
+// Compute exp(mean(log(max(x_i, 1e-30)))) over n samples.
+// Full 64-sample blocks multiply normalized mantissas in [1, 2) across 4 accumulators and sum
+// unbiased exponents separately, reducing 64 log evaluations to 1 per non-uniform block.
+template<Sample T> double geometric_mean(const T *data, int n) {
     double sum = 0;
     int i = 0;
     for (; n - i >= 64; i += 64) {
@@ -42,28 +45,33 @@ double mean(const T *data, int n) {
             same &= data[i + j] == data[i];
         }
         if (same) {
-            double value = fastLog(data[i]);
+            double value = fast_log_f64(data[i]);
             for (int j = 0; j < 64; ++j)
                 sum += value;
-        } else
-            sum += fastLog(products[0] * products[1] * products[2] * products[3], exponent);
+        } else {
+            sum += fast_log_f64(products[0] * products[1] * products[2] * products[3], exponent);
+        }
     }
     for (; i < n; ++i)
-        sum += fastLog(data[i]);
+        sum += fast_log_f64(data[i]);
     return std::exp(sum / n);
 }
-inline double besselI0(double x) {
+
+// Modified Bessel function of the first kind I0(x) via power series.
+inline double bessel_i0(double x) {
     double sum = 1, term = 1;
     for (int i = 1; i < 100; ++i) {
         term *= x * x / (4 * i * i);
         sum += term;
-        if (term < sum * 1e-17)
-            break;
+        if (term < sum * 1e-17) break;
     }
     return sum;
 }
+
 using Weights = std::vector<double>;
-inline std::shared_ptr<const Weights> weights(int taps, Window window) {
+
+// Build and cache the symmetric left half (ceil(taps / 2) samples) of the window function.
+inline std::shared_ptr<const Weights> window_weights(int taps, Window window) {
     struct Entry {
         int taps;
         Window window;
@@ -79,13 +87,13 @@ inline std::shared_ptr<const Weights> weights(int taps, Window window) {
         }
     }
     auto result = std::make_shared<Weights>((taps + 1) / 2);
-    double beta = std::clamp(.15 * taps - .5, 3., 14.5), denom = besselI0(beta);
+    double beta = std::clamp(.15 * taps - .5, 3., 14.5), denom = bessel_i0(beta);
     for (int i = 0; i < (taps + 1) / 2; ++i) {
         double r = 2. * i / (taps - 1), a = pi * r;
         double &v = (*result)[i];
         switch (window) {
         case Window::Kaiser:
-            v = besselI0(beta * std::sqrt(r * (2 - r))) / denom;
+            v = bessel_i0(beta * std::sqrt(r * (2 - r))) / denom;
             break;
         case Window::Hann:
             v = .5 - .5 * std::cos(a);
@@ -99,14 +107,16 @@ inline std::shared_ptr<const Weights> weights(int taps, Window window) {
         }
     }
     cache.push_front({taps, window, result});
-    if (cache.size() > 8)
-        cache.pop_back();
+    if (cache.size() > 8) cache.pop_back();
     return result;
 }
 
 struct Rotation {
     double c, s;
 };
+
+// Evaluate {cos(pi * phase), sin(pi * phase)} via a 1024-bin half-turn lookup table,
+// local degree-6/7 Taylor refinement, and one Newton unit-circle renormalization step.
 inline Rotation rotate(double phase) {
     static const auto lut = [] {
         std::array<Rotation, 1024> table;
@@ -126,9 +136,14 @@ inline Rotation rotate(double phase) {
     double x = c * a - s * b, y = s * a + c * b, f = 1.5 - .5 * (x * x + y * y);
     return {x * f, y * f};
 }
-template <Sample T>
-void synthesize(Response response, int taps, Frequencies freq, const Weights &window, Weights &scratch,
-                T *dest) {
+
+// Synthesize the normalized symmetric half-kernel (ceil(taps / 2) coefficients):
+// - Bandpass modulates a baseband lowpass of half-width (hi - lo)/2 to center (lo + hi)/2.
+// - Highpass and bandstop apply spectral inversion (delta[0] - ideal) on odd tap counts.
+// - Normalize unity gain at DC (Low/Stop), Nyquist (High), or passband center (Pass).
+template<Sample T>
+void synthesize_taps(Response response, int taps, Frequencies freq, const Weights &window,
+                     Weights &scratch, T *dest) {
     auto [lo, hi] = freq;
     bool band = hi > 0, invert = response == Response::High || response == Response::Stop;
     double width = band ? (hi - lo) * .5 : lo, mid = (lo + hi) * .5;
@@ -150,5 +165,5 @@ void synthesize(Response response, int taps, Frequencies freq, const Weights &wi
     for (int m = 0; m < (taps + 1) / 2; ++m)
         dest[m] = T(scratch[m] / gain);
 }
-} // namespace
-} // namespace vdsp::fir
+}  // namespace
+}  // namespace vdsp::fir

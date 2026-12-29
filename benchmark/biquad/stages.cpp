@@ -2,9 +2,9 @@
 // differences can make the estimated time for one stage negative.
 #include "vdsp/biquad.hpp"
 #include "common.hpp"
-#include "biquad/pipeline.hpp"
-#include "biquad/parameters.hpp"
-#include "utils/divider.hpp"
+#include "core/runtime/halide_ir.hpp"
+#include "core/utils/validation.hpp"
+#include "core/utils/divider.hpp"
 
 #include <HalideBuffer.h>
 
@@ -24,7 +24,7 @@ constexpr double kSf = 48000.0;
 constexpr size_t kNumSamples = static_cast<size_t>(kSf) * 60;  // 60 s mono
 
 template<typename T>
-Halide::Runtime::Buffer<T> toHalideBuffer(const std::vector<T> &v) {
+Halide::Runtime::Buffer<T> to_halide_buffer(const std::vector<T> &v) {
     Halide::Runtime::Buffer<T> buffer(static_cast<int>(v.size()));
     std::copy(v.begin(), v.end(), buffer.data());
     if (!v.empty()) buffer.set_host_dirty();
@@ -50,10 +50,10 @@ int main() {
         x[i] = dist(rng);
         cut[i] = 20.0 * std::pow(2000.0 / 20.0, static_cast<double>(i) / (kNumSamples - 1));
     }
-    auto bx = toHalideBuffer(x), bc = toHalideBuffer(cut);
+    auto bx = to_halide_buffer(x), bc = to_halide_buffer(cut);
     auto vx = benchmark::toBuffer(x), vc = benchmark::toBuffer(cut);
 
-    auto graph = vdsp::halide::biquad::buildPipelineGraph<double, false>();
+    auto graph = vdsp::halide_ir::biquad::build_biquad_stage_graph();
     const std::vector<Halide::Argument> &args = graph.args;
 
     Halide::Var c("c");
@@ -75,11 +75,11 @@ int main() {
     const auto vOut = graph.out.compile_to_callable(args);
 
     const int reps = 60;
-    auto timeVariant = [&](const Halide::Callable &variant, Halide::Runtime::Buffer<double> &out,
+    auto time_variant = [&](const Halide::Callable &variant, Halide::Runtime::Buffer<double> &out,
                            int32_t chunkSize, int32_t numChunks,
                            const Halide::Runtime::Buffer<int32_t> &start,
                            const Halide::Runtime::Buffer<int32_t> &len) {
-        const auto divider = vdsp::detail::makeDivider(chunkSize);
+        const auto divider = vdsp::detail::make_divider(chunkSize);
         Halide::Runtime::Buffer<uint8_t> reset(numChunks);
         reset.fill(0);
         reset.set_host_dirty();
@@ -119,12 +119,12 @@ int main() {
         Halide::Runtime::Buffer<double> ycOut(chunkSize, numChunks);
         Halide::Runtime::Buffer<double> nOut(N);
 
-        const double tMeanLog = timeVariant(vMeanLog, cOut, chunkSize, numChunks, start, len);
-        const double tCoef = timeVariant(vCoef, cOut, chunkSize, numChunks, start, len);
-        const double tChunkMap = timeVariant(vChunkMap, cOut, chunkSize, numChunks, start, len);
-        const double tScan = timeVariant(vScan, cOut, chunkSize, numChunks, start, len);
-        const double tYc = timeVariant(vYc, ycOut, chunkSize, numChunks, start, len);
-        const double tOut = timeVariant(vOut, nOut, chunkSize, numChunks, start, len);
+        const double tMeanLog = time_variant(vMeanLog, cOut, chunkSize, numChunks, start, len);
+        const double tCoef = time_variant(vCoef, cOut, chunkSize, numChunks, start, len);
+        const double tChunkMap = time_variant(vChunkMap, cOut, chunkSize, numChunks, start, len);
+        const double tScan = time_variant(vScan, cOut, chunkSize, numChunks, start, len);
+        const double tYc = time_variant(vYc, ycOut, chunkSize, numChunks, start, len);
+        const double tOut = time_variant(vOut, nOut, chunkSize, numChunks, start, len);
 
         if (!std::equal(nOut.data(), nOut.data() + N, ycOut.data())) {
             throw std::runtime_error("biquad gather changed the chunk output");
@@ -140,20 +140,20 @@ int main() {
         const double stageSum = times.coefficientDesign + times.chunkMap + times.scan +
                                 times.rerun + times.gather;
 
-        auto libraryCall = [&]() {
+        auto library_call = [&]() {
             auto y = vdsp::biquad::lowpass(vx, vc, kSf, 1.0 / std::sqrt(2.0), chunkSizeRequest);
             return y.size();
         };
-        libraryCall();
+        library_call();
         const auto la = Clock::now();
-        for (int r = 0; r < reps; ++r) (void)libraryCall();
+        for (int r = 0; r < reps; ++r) (void)library_call();
         const auto lb = Clock::now();
         const double tLibrary = elapsedMs(la, lb) / reps;
 
-        auto validationScan = [&]() { return vdsp::detail::invalidCutOffCount(bc.data(), N); };
-        volatile int sink = validationScan();
+        auto validation_scan = [&]() { return vdsp::detail::has_invalid_cutoff(bc.data(), N); };
+        volatile int sink = validation_scan();
         const auto va = Clock::now();
-        for (int r = 0; r < reps; ++r) sink = validationScan();
+        for (int r = 0; r < reps; ++r) sink = validation_scan();
         (void)sink;
         const auto vb = Clock::now();
         const double tValidation = elapsedMs(va, vb) / reps;

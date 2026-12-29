@@ -4,25 +4,26 @@
 
 #include <cstddef>
 #include <optional>
-#include <stdexcept>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace vdsp::interp {
 
-using vdsp::Sample;
+// Kaiser-windowed sinc resampling (polyphase table for exact small rationals, degree-5 Farrow otherwise).
+// - ratio and per-sample ratios express output samples per input sample (host-resident for buffers).
+// - Batch calc_output_length overloads return (totalOutputSamples, outputSequenceStarts).
+// - sinc allocates a new signal; sinc_into writes into a preallocated dst of matching layout.
 
 enum class Padding { ZeroPad, ClampPad, ReflectPad, CircularPad };
 
-// Generic resampling clock length-planning helpers
+// Single-sequence output length and required input prefix length queries.
 std::size_t calc_output_length(std::size_t inputLength, double ratio);
 std::size_t calc_input_length(std::size_t outputs, double ratio);
 
 template<Sample T> std::size_t calc_output_length(const Buffer<T> &ratios);
-
 template<Sample T> std::size_t calc_input_length(const Buffer<T> &ratios, std::size_t outputs);
 
+// Multi-sequence packed output layout queries: return (totalOutputSamples, outputIndices).
 std::pair<std::size_t, std::vector<std::size_t>>
 calc_output_length(std::size_t inputLength, double ratio, const std::vector<std::size_t> &indices);
 
@@ -33,57 +34,20 @@ calc_output_length(const Buffer<T> &ratios, const std::vector<std::size_t> &indi
 template<Sample T>
 std::pair<std::size_t, std::vector<std::size_t>> calc_output_length(const PackedBuffer<T> &ratios);
 
-template<Sample T>
-Buffer<T> sinc(const Buffer<T> &x, double ratio, std::size_t taps, Padding padding = Padding::ZeroPad,
-               std::optional<Backend> backend = std::nullopt);
+template<Signal S>
+S sinc(const S &x, double ratio, std::size_t taps, Padding padding = Padding::ZeroPad,
+       std::optional<Backend> backend = std::nullopt);
 
-template<Sample T>
-Buffer<T> sinc(const Buffer<T> &x, const Buffer<T> &ratios, std::size_t taps,
-               Padding padding = Padding::ZeroPad, std::optional<Backend> backend = std::nullopt);
+template<Signal S>
+S &sinc_into(S &dst, const S &x, double ratio, std::size_t taps, Padding padding = Padding::ZeroPad,
+             std::optional<Backend> backend = std::nullopt);
 
-template<Sample T>
-Buffer<T> &sinc_into(Buffer<T> &dst, const Buffer<T> &x, double ratio, std::size_t taps,
-                     Padding padding = Padding::ZeroPad, std::optional<Backend> backend = std::nullopt);
+template<Signal S, CompatibleBuffer<S> C>
+S sinc(const S &x, const C &ratios, std::size_t taps, Padding padding = Padding::ZeroPad,
+       std::optional<Backend> backend = std::nullopt);
 
-template<Sample T>
-Buffer<T> &sinc_into(Buffer<T> &dst, const Buffer<T> &x, const Buffer<T> &ratios, std::size_t taps,
-                     Padding padding = Padding::ZeroPad, std::optional<Backend> backend = std::nullopt);
-
-template<Sample T>
-PackedBuffer<T> sinc(const PackedBuffer<T> &x, double ratio, std::size_t taps,
-                     Padding padding = Padding::ZeroPad, std::optional<Backend> backend = std::nullopt);
-
-template<Sample T>
-PackedBuffer<T> sinc(const PackedBuffer<T> &x, const Buffer<T> &ratios, std::size_t taps,
-                     Padding padding = Padding::ZeroPad, std::optional<Backend> backend = std::nullopt);
-
-template<Sample T>
-PackedBuffer<T> &sinc_into(PackedBuffer<T> &dst, const PackedBuffer<T> &x, double ratio,
-                           std::size_t taps, Padding padding = Padding::ZeroPad,
-                           std::optional<Backend> backend = std::nullopt);
-
-template<Sample T>
-PackedBuffer<T> &sinc_into(PackedBuffer<T> &dst, const PackedBuffer<T> &x, const Buffer<T> &ratios,
-                           std::size_t taps, Padding padding = Padding::ZeroPad,
-                           std::optional<Backend> backend = std::nullopt);
-
-template<Sample T>
-PackedBuffer<T> sinc(const PackedBuffer<T> &x, const PackedBuffer<T> &ratios, std::size_t taps,
-                     Padding padding = Padding::ZeroPad,
-                     std::optional<Backend> backend = std::nullopt) {
-    if (ratios.indices() != x.indices())
-        throw std::invalid_argument("vdsp::interp: ratios indices must match x");
-    return sinc(x, ratios.buffer(), taps, padding, backend);
-}
-
-template<Sample T>
-PackedBuffer<T> &sinc_into(PackedBuffer<T> &dst, const PackedBuffer<T> &x,
-                           const PackedBuffer<T> &ratios, std::size_t taps,
-                           Padding padding = Padding::ZeroPad,
-                           std::optional<Backend> backend = std::nullopt) {
-    if (ratios.indices() != x.indices())
-        throw std::invalid_argument("vdsp::interp: ratios indices must match x");
-    return sinc_into(dst, x, ratios.buffer(), taps, padding, backend);
-}
+template<Signal S, CompatibleBuffer<S> C>
+S &sinc_into(S &dst, const S &x, const C &ratios, std::size_t taps, Padding padding = Padding::ZeroPad,
+             std::optional<Backend> backend = std::nullopt);
 
 }  // namespace vdsp::interp

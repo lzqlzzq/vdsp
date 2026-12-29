@@ -1,8 +1,8 @@
 #pragma once
 
-#include "runtime/runtime.hpp"
+#include "core/runtime/runtime.hpp"
 #if VDSP_USE_JIT
-#include "runtime/jit.hpp"
+#include "core/runtime/jit.hpp"
 #endif
 
 #include <deque>

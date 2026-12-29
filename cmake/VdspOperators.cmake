@@ -15,7 +15,12 @@ endif()
 
 function(vdsp_add_operator name)
     target_sources(vdsp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/${name}.cpp")
-    vdsp_add_pipeline(vdsp NAME ${name} SOURCES generator.cpp)
+    vdsp_add_pipeline(vdsp NAME ${name} SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/kernel.cpp")
+    if(VDSP_COMPILATION STREQUAL "AOT")
+        target_include_directories(${name}_generator PRIVATE "${PROJECT_SOURCE_DIR}/src")
+        target_include_directories(${name}_generator SYSTEM PRIVATE
+            $<TARGET_PROPERTY:Halide::Halide,INTERFACE_INCLUDE_DIRECTORIES>)
+    endif()
 endfunction()
 
 function(vdsp_add_variant name variant)

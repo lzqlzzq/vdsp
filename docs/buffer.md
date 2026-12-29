@@ -1,9 +1,10 @@
 # Buffers and Packed Batches
 
 Public 1D storage types live in [`<vdsp/buffer.hpp>`](../include/vdsp/buffer.hpp)
-and are implemented in [`src/buffer/`](../src/buffer/). The buffer header uses a forward declaration for
-the Halide device interface. The [invocation API](pipelines.md) uses the
-packaged Halide runtime headers.
+and are implemented in [`src/core/buffer/`](../src/core/buffer/). Both the buffer header
+and `<vdsp/vdsp.hpp>` use a forward declaration for the Halide device interface.
+The opt-in [`<vdsp/pipeline.hpp>`](pipelines.md) uses the packaged Halide
+runtime headers for `vdsp::run_pipeline`.
 
 ## Supported Element Types
 
@@ -13,6 +14,21 @@ packaged Halide runtime headers.
 
 Every `Buffer<T>` is nonempty, 1D, contiguous, and zero-based with length in
 `[1, INT32_MAX]`.
+
+## Operator constraints
+
+`Signal<S>` accepts a `Buffer<T>` or `PackedBuffer<T>` with a `Sample<T>`
+element type. The concept ignores cv and reference qualifiers.
+`CompatibleBuffer<C, S>` requires the same sample type for control and signal.
+
+| Signal `S` | Valid control `C` |
+|---|---|
+| `Buffer<T>` | `Buffer<T>` |
+| `PackedBuffer<T>` | `Buffer<T>` or `PackedBuffer<T>` |
+
+Supply one control value per input sample. Packed controls must have the same
+sequence starts as the signal. The runtime checks lengths and starts before
+dispatch. These constraints apply independently to both FIR band cutoffs.
 
 ## Copy-First vs Zero-Copy Construction
 

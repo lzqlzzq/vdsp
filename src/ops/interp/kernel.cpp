@@ -1,23 +1,25 @@
-#pragma once
-
-#include "vdsp/halide/interp_params.hpp"
-#include "vdsp/halide/ir.hpp"
+#include "weights.hpp"
+#include "core/runtime/halide_ir.hpp"
 
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
 
-namespace vdsp::halide::interp {
+namespace vdsp::halide_ir::interp {
 
 using namespace Halide;
 using Halide::Expr;
+using vdsp::detail::interp::kFarrowOrder;
+using vdsp::detail::interp::kPolyTerms;
+using vdsp::detail::interp::kSubPhases;
+using vdsp::detail::interp::Mode;
 
 struct PipelineInputs {
-    Expr outputs, q, magic, shift;
-    ImageParam outStart;
-    ImageParam x, idx, phase, weights, den;
+    Expr outputs, den, magic, shift;
+    ImageParam outputStart;
+    ImageParam x, centerIndex, fractionalPhase, weights, normalization;
     Expr padMode;
-    ImageParam seqStart, seqLen, seqId;
+    ImageParam sequenceStart, sequenceLength, sequenceId;
 };
 
 struct PipelineGraph {
@@ -28,8 +30,8 @@ struct PipelineGraph {
     int lanes;
 };
 
-inline PipelineGraph buildAlgorithm(const PipelineInputs &in, Mode mode, bool varlen,
-                                    Type sampleType, const Target &target) {
+inline PipelineGraph build_algorithm(const PipelineInputs &in, Mode mode, bool varlen, Type sampleType,
+                                     const Target &target) {
     PipelineGraph g;
     const bool table = mode == Mode::Table;
     const bool gpu = target.has_gpu_feature();
@@ -38,25 +40,28 @@ inline PipelineGraph buildAlgorithm(const PipelineInputs &in, Mode mode, bool va
     const int width = table ? chains * lanes : lanes;
     const Var &o = g.o, &lane = g.lane, &k = g.k;
     g.padMode = in.padMode;
-    g.m = table ? in.outputs : in.idx.dim(0).extent();
+    g.m = table ? in.outputs : in.centerIndex.dim(0).extent();
     const Expr taps = g.taps = in.weights.dim(0).extent();
     const Expr n = g.n = in.x.dim(0).extent();
     const Expr left = (taps - 1) / 2, right = taps / 2;
     const Expr zero = cast(sampleType, 0);
     Expr start = 0, len = n, offset = o;
     if (varlen) {
-        const Expr blocks = in.seqStart.dim(0).extent();
-        const Expr c = clamp(in.seqId(o), 0, blocks - 1);
-        start = in.seqStart(c);
-        len = in.seqLen(c);
-        if (table) offset = o - in.outStart(c);
+        const Expr blocks = in.sequenceStart.dim(0).extent();
+        const Expr c = clamp(in.sequenceId(o), 0, blocks - 1);
+        start = in.sequenceStart(c);
+        len = in.sequenceLength(c);
+        if (table) offset = o - in.outputStart(c);
     }
 
+    // 1. Resolve per-output input center index, subphase row, and exact zero-phase copy flag:
+    //    - Table mode divides (offset * den) by num without hardware integer division.
+    //    - Farrow mode maps fractionalPhase in [0, 1) onto subinterval row in [0, 15] and z in [-1, 1].
     Expr center, row, z = zero, copy;
     if (table) {
         g.phases = in.weights.dim(1).extent();
-        const Expr p = cast<uint32_t>(g.phases);
-        const Expr q = cast<uint32_t>(in.q);
+        const Expr num = cast<uint32_t>(g.phases);
+        const Expr den = cast<uint32_t>(in.den);
         const auto divide = [&](Expr x) {
             const Expr hi = mul_high_u32(x, in.magic, target.has_feature(Target::Metal));
             return select(g.phases == 1, x, hi >> cast<uint32_t>(in.shift));
@@ -64,17 +69,17 @@ inline PipelineGraph buildAlgorithm(const PipelineInputs &in, Mode mode, bool va
         const Expr x = cast<uint32_t>(offset);
         Expr whole = divide(x);
         if (!gpu) {
-            g.shortClock = cast<uint64_t>(g.m - 1) * cast<uint64_t>(q) <= INT32_MAX;
+            g.shortClock = cast<uint64_t>(g.m - 1) * cast<uint64_t>(den) <= INT32_MAX;
             whole = select(g.shortClock, cast<uint32_t>(0), whole);
         }
-        const Expr partial = (x - whole * p) * q;
+        const Expr partial = (x - whole * num) * den;
         const Expr extra = divide(partial);
-        center = start + cast<int32_t>(whole * q + extra);
-        row = cast<int32_t>(partial - extra * p);
+        center = start + cast<int32_t>(whole * den + extra);
+        row = cast<int32_t>(partial - extra * num);
         copy = row == 0;
     } else {
-        center = in.idx(o);
-        const Expr mu = in.phase(o);
+        center = in.centerIndex(o);
+        const Expr mu = in.fractionalPhase(o);
         const Expr ph = mu * kSubPhases;
         row = min(cast<int32_t>(ph), kSubPhases - 1);
         z = 2 * (ph - cast(sampleType, row)) - 1;
@@ -102,6 +107,7 @@ inline PipelineGraph buildAlgorithm(const PipelineInputs &in, Mode mode, bool va
         return coefficient(t, power) * sample(center - left + t);
     };
 
+    // 2. Interior vectorized tap accumulation (4 chains in Table CPU mode, 6 monomial powers in Farrow).
     g.part(lane, k, o) = zero;
     RDom rt(0, taps / width);
     g.rt = rt;
@@ -117,14 +123,14 @@ inline PipelineGraph buildAlgorithm(const PipelineInputs &in, Mode mode, bool va
     if (!gpu) {
         if (lanes == 2) {
             // ADR 0003: avoid hoisting unsafe_promise_clamped above a one-trip SSE2/NEON tail guard.
-            const auto safeSample = [&](Expr i) { return in.x(clamp(i, 0, n - 1)); };
-            const auto safeCoeff = [&](Expr t, Expr power) -> Expr {
+            const auto safe_sample = [&](Expr i) { return in.x(clamp(i, 0, n - 1)); };
+            const auto safe_coeff = [&](Expr t, Expr power) -> Expr {
                 if (table) return in.weights(t, clamp(row, 0, in.weights.dim(1).extent() - 1));
                 return in.weights(t, power, clamp(row, 0, kSubPhases - 1));
             };
             const Expr lastTap = clamp(taps - 1, 0, taps - 1);
             g.tail(k, o) = select(activeFast && (taps % 2 == 1),
-                                  safeCoeff(lastTap, k) * safeSample(center - left + lastTap), zero);
+                                  safe_coeff(lastTap, k) * safe_sample(center - left + lastTap), zero);
         } else {
             g.tail(k, o) = zero;
             RDom tail(0, taps % lanes);
@@ -134,7 +140,8 @@ inline PipelineGraph buildAlgorithm(const PipelineInputs &in, Mode mode, bool va
         }
     }
 
-    const auto boundarySample = [&](Expr t) {
+    // 3. Sequence-boundary padding loop (ZeroPad=0, ClampPad=1, ReflectPad=2, CircularPad=3).
+    const auto boundary_sample = [&](Expr t) {
         const Expr pos = cast<uint32_t>(relCenter) + cast<uint32_t>(t);
         const Expr origin = cast<uint32_t>(left);
         const Expr before = pos < origin;
@@ -152,8 +159,9 @@ inline PipelineGraph buildAlgorithm(const PipelineInputs &in, Mode mode, bool va
     RDom er(0, taps);
     er.where(activeEdge);
     er.where(in.padMode != 0 || ((er >= left - relCenter) && (er < left + min(taps, len - relCenter))));
-    g.edge(k, o) += coefficient(er, k) * boundarySample(er);
+    g.edge(k, o) += coefficient(er, k) * boundary_sample(er);
 
+    // 4. Reduce vector lanes and evaluate the normalized degree-5 Estrin polynomial in Farrow mode.
     const auto moment = [&](Expr j) {
         Expr sum = zero;
         for (int l = 0; l < lanes; ++l) {
@@ -178,16 +186,19 @@ inline PipelineGraph buildAlgorithm(const PipelineInputs &in, Mode mode, bool va
         const Expr subphase = unsafe_promise_clamped(row, 0, kSubPhases - 1);
         g.moments(k, o) = moment(k);
         const Expr numerator = polynomial([&](int j) { return g.moments(j, o); });
-        const Expr den = polynomial([&](int j) { return in.den(j, subphase); });
-        value = (gpu ? numerator : strict_float(numerator)) / den;
+        const Expr normalization = polynomial([&](int j) { return in.normalization(j, subphase); });
+        value = (gpu ? numerator : strict_float(numerator)) / normalization;
     }
     g.out(o) = select(copy, sample(center), value);
     return g;
 }
 
-inline void scheduleCpu(PipelineGraph &g) {
+inline void schedule_cpu(PipelineGraph &g) {
     Var oo("oo"), oi("oi");
-    g.out.compute_root().bound(g.o, 0, g.m).split(g.o, oo, oi, 2048, TailStrategy::GuardWithIf).parallel(oo);
+    g.out.compute_root()
+        .bound(g.o, 0, g.m)
+        .split(g.o, oo, oi, 2048, TailStrategy::GuardWithIf)
+        .parallel(oo);
     if (g.phases.defined())
         g.out.specialize(g.taps == 64 && g.padMode == 0 && g.phases > 1 && g.shortClock);
     if (g.moments.defined()) g.moments.compute_at(g.out, oi).unroll(g.k);
@@ -209,7 +220,7 @@ inline void scheduleCpu(PipelineGraph &g) {
     g.edge.update().specialize(g.padMode == 1);
 }
 
-inline void scheduleGpu(PipelineGraph &g) {
+inline void schedule_gpu(PipelineGraph &g) {
     Var bo("o_b"), to("o_t");
     g.out.compute_root().bound(g.o, 0, g.m).gpu_tile(g.o, bo, to, 128, TailStrategy::GuardWithIf);
     g.meta.compute_at(g.out, to);
@@ -221,8 +232,8 @@ inline void scheduleGpu(PipelineGraph &g) {
     g.edge.update().specialize(g.padMode == 1);
 }
 
-inline Func buildPipeline(const PipelineInputs &in, Mode mode, bool varlen, Type sampleType,
-                          const Target &target) {
+inline Func build_pipeline(const PipelineInputs &in, Mode mode, bool varlen, Type sampleType,
+                           const Target &target) {
     const bool gpu = target.has_gpu_feature();
     if (sampleType != Float(32) && sampleType != Float(64)) {
         throw std::invalid_argument("interp supports float/double only");
@@ -238,17 +249,89 @@ inline Func buildPipeline(const PipelineInputs &in, Mode mode, bool varlen, Type
     } else {
         in.weights.dim(1).set_bounds(0, kPolyTerms).set_stride(taps);
         in.weights.dim(2).set_bounds(0, kSubPhases).set_stride(kPolyTerms * taps);
-        in.den.dim(0).set_bounds(0, kPolyTerms).set_stride(1);
-        in.den.dim(1).set_bounds(0, kSubPhases).set_stride(kPolyTerms);
+        in.normalization.dim(0).set_bounds(0, kPolyTerms).set_stride(1);
+        in.normalization.dim(1).set_bounds(0, kSubPhases).set_stride(kPolyTerms);
     }
 
-    auto graph = buildAlgorithm(in, mode, varlen, sampleType, target);
+    auto graph = build_algorithm(in, mode, varlen, sampleType, target);
     if (gpu) {
-        scheduleGpu(graph);
+        schedule_gpu(graph);
     } else {
-        scheduleCpu(graph);
+        schedule_cpu(graph);
     }
     return graph.out;
 }
 
-}  // namespace vdsp::halide::interp
+}  // namespace vdsp::halide_ir::interp
+
+namespace {
+namespace interp = vdsp::halide_ir::interp;
+using interp::Mode;
+
+class InterpGenerator : public Halide::Generator<InterpGenerator> {
+public:
+    GeneratorParam<Halide::Type> sample_type{"sample_type", Halide::Float(32)};
+    GeneratorParam<Mode> mode{"mode", Mode::Table, {{"table", Mode::Table}, {"farrow", Mode::Farrow}}};
+    GeneratorParam<bool> varlen{"varlen", false};
+    Input<Halide::Buffer<>> x{"x", 1}, weights{"weights"};
+    Input<int32_t> padMode{"padMode"};
+    Output<Halide::Buffer<>> output{"output"};
+
+    void configure() {
+        x.set_type(sample_type);
+        weights.set_type(sample_type);
+        weights.set_dimensions(mode == Mode::Table ? 2 : 3);
+        output.set_type(sample_type);
+        if (mode == Mode::Farrow) {
+            normalization = add_input<Halide::Buffer<>>("normalization", sample_type, 2);
+            centerIndex = add_input<Halide::Buffer<int32_t>>("centerIndex", 1);
+            fractionalPhase = add_input<Halide::Buffer<>>("fractionalPhase", sample_type, 1);
+        } else {
+            outputs = add_input<int32_t>("outputs");
+            den = add_input<int32_t>("den");
+            magic = add_input<uint32_t>("magic");
+            shift = add_input<int32_t>("shift");
+        }
+        if (varlen) {
+            sequenceStart = add_input<Halide::Buffer<int32_t>>("sequenceStart", 1);
+            sequenceLength = add_input<Halide::Buffer<int32_t>>("sequenceLength", 1);
+            sequenceId = add_input<Halide::Buffer<int32_t>>("sequenceId", 1);
+            if (mode == Mode::Table) outputStart = add_input<Halide::Buffer<int32_t>>("outputStart", 1);
+        }
+    }
+
+    void generate() {
+        interp::PipelineInputs in;
+        in.x = x;
+        in.weights = weights;
+        in.padMode = padMode;
+        if (normalization) in.normalization = *normalization;
+        if (centerIndex) {
+            in.centerIndex = *centerIndex;
+            in.fractionalPhase = *fractionalPhase;
+        } else {
+            in.outputs = *outputs;
+            in.den = *den;
+            in.magic = *magic;
+            in.shift = *shift;
+        }
+        if (varlen) {
+            in.sequenceStart = *sequenceStart;
+            in.sequenceLength = *sequenceLength;
+            in.sequenceId = *sequenceId;
+            if (outputStart) in.outputStart = *outputStart;
+        }
+        output = interp::build_pipeline(in, mode, varlen, sample_type, get_target());
+    }
+
+private:
+    Input<Halide::Buffer<>> *normalization = nullptr, *fractionalPhase = nullptr;
+    Input<Halide::Buffer<int32_t>> *centerIndex = nullptr, *sequenceStart = nullptr,
+                                   *sequenceLength = nullptr, *sequenceId = nullptr,
+                                   *outputStart = nullptr;
+    Input<int32_t> *outputs = nullptr, *den = nullptr, *shift = nullptr;
+    Input<uint32_t> *magic = nullptr;
+};
+}  // namespace
+
+HALIDE_REGISTER_GENERATOR(InterpGenerator, vdsp_interp)

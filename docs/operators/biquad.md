@@ -24,10 +24,10 @@ signed 32-bit index.
 
 Each call starts from zero state. Supply the type after the chunk size for
 `filter` and `filter_`. An optional final backend overrides input inference.
-Without crossing chunks, allocating calls flatten the two-dimensional direct
+Without split chunks, allocating calls flatten the two-dimensional direct
 output to the sample count. The `filter_`, `lowpass_` and `highpass_` functions
 write the original signal allocation and return it by reference. They use
-`biquad_gather` for aligned chunks and `biquad_varlen` for crossing chunks.
+`biquad_gather` for aligned chunks and `biquad_varlen` for split chunks.
 Cutoff storage can overlap the signal. The mean logarithms and chunk outputs
 are complete before the final gather starts.
 
@@ -48,7 +48,7 @@ d2_next = b2*x - a2*y
 Each chunk yields an affine map of its entering state to its final state. A
 double-precision scan computes chunk boundary states, and each chunk reruns in
 parallel from its boundary state. For `PackedBuffer<T>`, sequence starts split
-chunks into independent pieces and reset filter state at every sequence start.
+chunks into independent subchunks and reset filter state at every sequence start.
 
 ## Precision and device residency
 
@@ -62,3 +62,12 @@ Supply a current host signal for CPU or a device-resident `float` signal on the
 selected GPU. Every backend reads the cutoff buffer on the host. Invalid inputs
 raise `std::invalid_argument`; execution or synchronization failures raise
 `std::runtime_error`. See [runtime.md](../runtime.md).
+
+## Implementation
+
+The public declarations use [`Signal` and `CompatibleBuffer`](../buffer.md).
+The [host](../../src/ops/biquad/biquad.cpp) maps split chunks to subchunks
+in a `ChunkPlan`. The stage benchmark calls `build_biquad_stage_graph` for
+the single-sequence, double-precision gather path.
+The [kernel](../../src/ops/biquad/kernel.cpp) contains the Halide algorithm,
+schedule and Generator. AOT and JIT use the same graph.

@@ -2,9 +2,24 @@
 
 #include <Halide.h>
 #include <cstdint>
+#include <vector>
 
-namespace vdsp::halide {
+namespace vdsp::halide_ir {
 using namespace Halide;
+
+namespace fir {
+Func build_fir_pipeline(bool packed, const Target &target, Type type, ImageParam x, ImageParam h,
+                        ImageParam plan, Expr base, Expr taps, Expr mode, Expr magic, Expr shift);
+}
+
+namespace biquad {
+struct BiquadStageGraph {
+    Func meanLog, coef, chunkQ, chunkM, chunkState, yc, out;
+    std::vector<Argument> args;
+};
+
+BiquadStageGraph build_biquad_stage_graph(const Target &target = get_host_target());
+}
 
 inline Expr mul_high_u32(Expr a, Expr b, bool split) {
     if (!split) return cast<uint32_t>((cast<uint64_t>(a) * cast<uint64_t>(b)) >> 32);
@@ -45,4 +60,4 @@ inline void schedule_1d(Func &out, Var o, Expr extent, Type type, const Target &
             .vectorize(lane, target.natural_vector_size(type), TailStrategy::GuardWithIf);
     }
 }
-}  // namespace vdsp::halide
+}  // namespace vdsp::halide_ir

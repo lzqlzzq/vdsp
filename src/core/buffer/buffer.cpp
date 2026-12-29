@@ -1,6 +1,6 @@
-#include "buffer_storage.hpp"
-#include "runtime/runtime.hpp"
-#include "utils/validation.hpp"
+#include "core/buffer/buffer_storage.hpp"
+#include "core/runtime/runtime.hpp"
+#include "core/utils/validation.hpp"
 
 #include <algorithm>
 #include <cstdint>

@@ -1,4 +1,4 @@
-#include "runtime.hpp"
+#include "core/runtime/runtime.hpp"
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -12,8 +12,8 @@ void vdsp::runtime::ErrorContext::record(const char *text) {
 }
 
 #if VDSP_USE_JIT
-#include "jit.hpp"
-#include "vdsp/halide/jit.hpp"
+#include "core/runtime/jit.hpp"
+#include "vdsp_jit_support.hpp"
 #else
 extern "C" void vdsp_rt_error(void *context, const char *message) {
     if (!context) return;

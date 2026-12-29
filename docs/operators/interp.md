@@ -42,10 +42,10 @@ exceeds `M - 1`. Apply the helper separately to each sequence in a batch.
 
 ### Fixed rate
 
-A bounded continued-fraction search recognizes a reduced fraction `p/q` only
-when `p, q` are in `[1, 4096]` and `double(p) / q` reproduces `ratio` exactly.
-When recognized and `p * taps <= 4,000,000`, **Table** mode uses a normalized
-polyphase table of shape `(taps, p)` with division-free indexing. Otherwise,
+A bounded continued-fraction search recognizes a reduced fraction `num/den` only
+when `num, den` are in `[1, 4096]` and `double(num) / den` reproduces `ratio` exactly.
+When recognized and `num * taps <= 4,000,000`, **Table** mode uses a normalized
+polyphase table of shape `(taps, num)` with division-free indexing. Otherwise,
 **Farrow** mode computes host center/phase grids and evaluates a degree-5
 piecewise Chebyshev-Lobatto polynomial across 16 subintervals.
 
@@ -88,3 +88,13 @@ separate CPU call. Maximum absolute difference must be at most `1e-6` for
 CPU `float` and `1e-12` for CPU `double`, and below `1e-4` for GPU `float`. Run
 `interp_bench` in Release to benchmark fixed, variable, packed, and optional
 `libsoxr` HQ/VR comparisons.
+
+## Implementation
+
+The public declarations use [`Signal` and `CompatibleBuffer`](../buffer.md).
+The [host](../../src/ops/interp/interp.cpp) uses `RationalRate` or
+`PhaseAccumulator` to plan a `SampleGrid`. The [weight caches](../../src/ops/interp/weights.hpp)
+mark newly built polyphase tables, Farrow coefficients and normalization
+buffers host-dirty before device use.
+The [kernel](../../src/ops/interp/kernel.cpp) contains the Halide algorithm,
+schedule and Generator. AOT and JIT use the same graph.

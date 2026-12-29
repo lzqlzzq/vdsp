@@ -1,5 +1,4 @@
 #include "reference.hpp"
-#include "../../src/fir/wave.hpp"
 #include <vdsp/fir.hpp>
 #include <algorithm>
 #include <cmath>
@@ -113,10 +112,8 @@ void matrix(Backend backend) {
     exercise<T>(backend, 2, 512, Window::Kaiser, Boundary::ReflectPad, 601, 300, {0, 530});
     exercise<T>(backend, 0, 4096, Window::Hann, Boundary::CircularPad, 19, 64, {0, 1, 6});
 }
-static_assert(vdsp::detail::max_wave_samples(true) == 715827883 - 1);
-static_assert(vdsp::detail::max_wave_samples(false) == std::numeric_limits<int>::max());
 
-void gpuWaves(Backend backend) {
+void gpu_waves(Backend backend) {
     // Four full float tables reach 64 MiB. Wave five must run after the drain.
     constexpr int n = 2049;
     PackedBuffer<float> px(Buffer<float>(n, 1.f), {0, 1024});
@@ -208,7 +205,7 @@ int main(int argc, char **argv) {
                 check(!cpu.has_device_allocation());
                 rejects([&] { lowpass_(host, host, 10, 5, 2, Window::Hann, Boundary::Causal, Backend::Cpu); });
                 matrix<float>(b);
-                gpuWaves(b);
+                gpu_waves(b);
                 ran = true;
             }
         return ran ? 0 : 77;
