@@ -80,9 +80,9 @@ Enforce three invariants across every Run:
 2. Require `T1` to:
    - Implement the shared Halide graph, CPU/GPU schedules, Generator, `JitCache<Key>`,
      and host validation without committing to Git.
-   - Build independent `double`-precision reference tests (sharing zero
-     production lookup-table or fast-indexing code) covering `AOT`/`JIT` ×
-     `Debug`/`Release` and `-check_unsafe_promises`.
+   - Compare against SciPy or NumPy under the
+     [numerical reference rules](../../../CONTRIBUTING.md#numerical-references).
+     Cover `AOT`/`JIT` × `Debug`/`Release` and `-check_unsafe_promises`.
    - Freeze baseline benchmark binaries and `libvdsp.so` under
      `build/<run>/baseline/` with `sha256` checksums.
 3. End your turn and wait for `T1` `worker_done`.
@@ -143,6 +143,7 @@ When `T2a_rk` settles, archive its report and winning diff under
    [references/task-specs.md](./references/task-specs.md):
    - `AOT-Debug`, `AOT-Release`, `JIT-Debug`, `JIT-Release`, baseline-ISA
      `Release`, and `-check_unsafe_promises` CTest + runnable examples.
+   - Reproduce the SciPy or NumPy comparisons and verify the declared error limits.
    - [scripts/audit_operator.py](./scripts/audit_operator.py) across all CPU
      and GPU targets, plus fresh-prefix `cmake --install` and standalone Clang
      `test/consumer` with `-Wall -Wextra -Wpedantic -Werror`.
