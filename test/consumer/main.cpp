@@ -7,11 +7,16 @@
 #include <utility>
 #include <vector>
 
+static_assert(vdsp::Signal<const vdsp::PackedBuffer<double> &>);
+static_assert(!vdsp::Signal<vdsp::Buffer<std::int32_t>>);
+static_assert(vdsp::CompatibleBuffer<vdsp::Buffer<float>, vdsp::PackedBuffer<float>>);
+static_assert(!vdsp::CompatibleBuffer<vdsp::PackedBuffer<float>, vdsp::Buffer<float>>);
+static_assert(!vdsp::CompatibleBuffer<vdsp::Buffer<double>, vdsp::Buffer<float>>);
 static_assert(!vdsp::Sample<int>);
 static_assert(!vdsp::BufferElement<std::uint16_t> && !vdsp::BufferElement<float *>);
 
 template<vdsp::BufferElement T>
-bool packedConsumer() {
+bool packed_consumer() {
     vdsp::Buffer<T> x(3, static_cast<T>(7));
     vdsp::PackedBuffer<T> p(x, {0, 1});
     const auto copies = p.unpack(false);
@@ -27,9 +32,9 @@ int main() {
     auto filtered = vdsp::fir::lowpass(signal, cutoff, 10, 9, 3);
     if (filtered.size() != 9 || !std::isfinite(filtered[4])) return 1;
 
-    if (!packedConsumer<float>() || !packedConsumer<double>() ||
-        !packedConsumer<std::int32_t>() || !packedConsumer<std::uint32_t>() ||
-        !packedConsumer<std::int64_t>() || !packedConsumer<std::uint64_t>()) return 1;
+    if (!packed_consumer<float>() || !packed_consumer<double>() ||
+        !packed_consumer<std::int32_t>() || !packed_consumer<std::uint32_t>() ||
+        !packed_consumer<std::int64_t>() || !packed_consumer<std::uint64_t>()) return 1;
 
     vdsp::Buffer<double> x(19, 0.25), cut(19, 1000.0);
     auto y = vdsp::biquad::lowpass(x, cut, 48000, 0.707, 8);

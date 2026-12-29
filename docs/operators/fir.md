@@ -23,7 +23,7 @@ backend defaults to the signal backend. Append `_` to any function name to
 update the signal and return it by reference. Parallel convolution reads
 neighboring samples. The function computes a temporary result and copies it
 back to the original host or device allocation. A cutoff can overlap the
-signal. Each band cutoff can independently use flat or packed storage.
+signal. For packed signals, each band cutoff can independently use flat or packed storage.
 
 ## Input contract
 
@@ -46,10 +46,10 @@ for residency, in-place aliasing, and synchronization guarantees.
 Use global chunks with index `floor(o / chunkSize)`. Truncate the last chunk at
 `N`. Split each chunk at every internal sequence start.
 
-For each piece and each cutoff, compute the geometric mean `F` in binary64.
+For each segment and each cutoff, compute the geometric mean `F` in binary64.
 Floor each sample at `1e-30` Hz before taking its natural logarithm. Full
 64-sample tiles combine mantissa products and exponent sums with the biquad
-Estrin logarithm polynomial. Reuse the first piece's normalized frequencies when
+Estrin logarithm polynomial. Reuse the first segment's normalized frequencies when
 every supplied cutoff buffer is constant over the entire input.
 
 - Single cutoff: `fc = clamp(F, sf * 1e-9, sf * 0.5 * (1 - 1e-6))`.
@@ -59,8 +59,8 @@ every supplied cutoff buffer is constant over the entire input.
 Normalize to `w = 2 fc / sf`. Share equal rows within each wave, limiting the
 coefficient table to 16 MiB per wave. A packed plan has three fields per
 sample. Split waves at or before `floor(INT32_MAX / 3) = 715827882` samples
-so the plan extent product fits in signed 32 bits. A split inside a piece
-preserves the mean of the entire piece.
+so the plan extent product fits in signed 32 bits. A split inside a segment
+preserves the mean of the entire segment.
 
 On GPU, count the bytes of coefficient tables and plans retained by this FIR
 call. Once the total reaches 64 MiB, synchronize and release completed work
@@ -97,3 +97,13 @@ Compare against [full direct convolution](../../test/fir/reference.hpp) in
 `1e-5` for CPU or GPU `float`. Run `fir_bench` and `fir_stages` in Release to
 measure packed speedup and stage throughput. `libsoxr` has no equivalent
 time-varying FIR API.
+
+## Implementation
+
+The public declarations use [`Signal` and `CompatibleBuffer`](../buffer.md).
+The [host](../../src/ops/fir/fir.cpp) groups `FilterSegment` entries in
+`SegmentScratch`. It uses [design.hpp](../../src/ops/fir/design.hpp) to
+synthesize symmetric tap rows. Each CPU wave uses separate
+[scratch buffers](../runtime.md) for the tap table and the plan.
+The [kernel](../../src/ops/fir/kernel.cpp) contains the Halide algorithm,
+schedule and Generator. AOT and JIT use the same graph.

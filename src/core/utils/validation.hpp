@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -46,6 +47,18 @@ static inline void require_indices(const char *op, std::span<const std::size_t> 
 static inline void require_indices(const char *op, const std::vector<std::size_t> &indices,
                                    std::int32_t length) {
     require_indices(op, std::span<const std::size_t>(indices), length);
+}
+
+// Accumulate invalid samples before throwing so the host can vectorize
+// both ordered comparisons. NaNs fail both comparisons.
+template<typename T>
+inline bool has_invalid_cutoff(const T *values, int32_t length) {
+    int32_t bad = 0;
+    for (int32_t i = 0; i < length; ++i) {
+        const T v = values[i];
+        bad += (v > T(0) && v <= std::numeric_limits<T>::max()) ? 0 : 1;
+    }
+    return bad != 0;
 }
 
 }  // namespace vdsp::detail

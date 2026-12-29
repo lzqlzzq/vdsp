@@ -2,7 +2,7 @@
 
 Use [direct operators](README.md) for separate DSP calls. To fuse operations,
 declare a Halide Generator. Build it with [VdspPipelines.cmake](../cmake/VdspPipelines.cmake).
-Call the generated selector through [vdsp::invoke](../include/vdsp/invoke.hpp).
+Call the generated selector through [vdsp::run_pipeline](../include/vdsp/pipeline.hpp).
 The [example](../example/pipeline/) windows a signal, applies gain and computes
 `z / (1 + abs(z))` in one scheduled function.
 
@@ -42,16 +42,27 @@ order and scalar types for each sample type of a variant.
   `<name>_kernels.hpp` supplies both a typed selector and a selector that
   takes `(Backend, halide_type_t)`.
 - Set `VDSP_COMPILATION=JIT` to compile the registered Generator on first use.
-  The wrapper exports a registration anchor. Each typed selector caches its
+  Each typed selector caches its
   callable per backend. An external JIT client linked to the installed AOT
   library supports CPU only because the two runtimes own distinct device
   interfaces. Use a JIT build of the whole project for GPU JIT pipelines.
 
-## Invoke a pipeline
+## Run a pipeline
 
-Pass the backend, typed selector, destination, first input and remaining
-Generator arguments in declaration order. For the example, use
-`vdsp::invoke(vdsp::Backend::Cpu, vdsp::generated::fused_clip<float>, y, x, window, 2.0f)`.
+Include the selector header and the opt-in runtime header. Pass the backend,
+typed selector, destination, first input and remaining Generator arguments
+in declaration order.
+
+```cpp
+#include "fused_kernels.hpp"
+#include <vdsp/pipeline.hpp>
+
+void process(vdsp::Buffer<float> &y, const vdsp::Buffer<float> &x,
+             const vdsp::Buffer<float> &window) {
+    vdsp::run_pipeline(vdsp::Backend::Cpu, vdsp::kernels::fused_clip<float>, y, x, window, 2.0f);
+}
+```
+
 The selector binds the kernel to the validated backend. The function appends
 the output descriptor and returns the destination by reference.
 
@@ -62,19 +73,17 @@ argument. Match the declared scalar types exactly. Follow the
 retains descriptors and error contexts through synchronization. A successful
 call marks the output range current on the selected backend.
 
-## Compiler-only building blocks
+## Build boundaries
 
-Include the headers below only in compiler targets. The umbrella header
-`<vdsp/vdsp.hpp>` contains the runtime API.
+Include `<Halide.h>` in the Generator source. CMake writes the selectors and
+JIT support header into the target's build directory. Executables, modules
+and shared libraries compile the Generator source directly. Their JIT builds
+define an anchor in a separate translation unit. For a static JIT library,
+CMake combines the first source and the anchor in one archive member.
+The selector calls the anchor in `vdsp::kernels::detail` so the linker retains
+the Generator registration.
 
-| Header | Functions in `vdsp::halide` |
-|---|---|
-| [ir.hpp](../include/vdsp/halide/ir.hpp) | `mul_high_u32`, `fast_div_u32`, `periodic_remainder`, `schedule_1d` |
-| [fir.hpp](../include/vdsp/halide/fir.hpp) | `fir::pipeline` binds the coefficient table and per-wave plan to a scheduled Func. |
-| [biquad.hpp](../include/vdsp/halide/biquad.hpp) | `biquad::buildAlgorithm` constructs the scan and recurrence. `biquad::buildPipeline` applies the target schedule. |
-| [interp.hpp](../include/vdsp/halide/interp.hpp) | `interp::buildAlgorithm` accepts `PipelineInputs`. `interp::buildPipeline` constrains buffers and schedules the result. |
-
-These low-level builders require the same validated metadata as their
-Generators. Keep positive divisors and the matching multiplier and shift.
-Use the bounded remainder only for a positive period and a distance less
-than the period plus 8192. Preserve per-sequence boundaries and state resets.
+The umbrella header `<vdsp/vdsp.hpp>` provides direct operators without
+Halide headers. The built-in algorithms and schedules in
+`src/ops/<operator>/kernel.cpp` and [IR helpers](../src/core/runtime/halide_ir.hpp)
+are private to the library build.

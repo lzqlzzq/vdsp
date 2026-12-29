@@ -15,9 +15,10 @@ sentences, one action per procedural step, and consistent terminology.
 
 - Use AOT for production and JIT for development. Both modes expose the same
   public API and the same CMake target, `vdsp::vdsp`. Install only AOT packages.
-- Keep runtime headers self-contained. Use only C++20 and Halide runtime
-  headers. Keep compiler APIs in the opt-in [Halide builders](include/vdsp/halide/)
-  and generator sources. Keep the umbrella header free of compiler dependencies.
+- Keep the umbrella header and direct operator declarations free of Halide
+  headers. Include [`<vdsp/pipeline.hpp>`](include/vdsp/pipeline.hpp) to call
+  `vdsp::run_pipeline` with a selector from `vdsp::kernels`. Keep compiler APIs
+  in private implementation files and custom Generator sources.
 - Respect the selected `vdsp::Backend`. Infer the backend from the signal. GPU
   packages include CPU support. Reject unsupported backend or type combinations
   explicitly. Prohibit implicit CPU or JIT fallback, silent precision changes,
@@ -26,12 +27,14 @@ sentences, one action per procedural step, and consistent terminology.
   residency on entry and document algorithm-internal metadata transfers,
   synchronization, completion, and allocation lifetime.
 - Keep backend selection, JIT cache locking, error handling, and device
-  synchronization in [src/runtime/](src/runtime/). Keep buffer storage in
-  [src/buffer/](src/buffer/) and shared validation and divider helpers in
-  [src/utils/](src/utils/). Keep parameter validation, host
-  preparation, output ownership, kernel binding and Generators in
-  `src/<operator>/`. Share the Halide algorithm and schedule with custom pipelines. Add shared abstractions only when an actual
-  caller requires them.
+  synchronization in [src/core/runtime/](src/core/runtime/). Keep buffer storage in
+  [src/core/buffer/](src/core/buffer/) and shared validation and divider helpers in
+  [src/core/utils/](src/core/utils/). Keep parameter validation and host planning
+  in `src/ops/<operator>/<operator>.cpp`. Put the algorithm, schedule and Generator
+  in `src/ops/<operator>/kernel.cpp`. Compile this translation unit directly
+  for the AOT Generator and the JIT shared library. Share graph builders with
+  stage benchmarks through [halide_ir.hpp](src/core/runtime/halide_ir.hpp).
+  Keep `buffer_storage.hpp` private to [src/core/](src/core/).
 - Migrate every affected caller and remove obsolete entry points, forwarding
   headers, and CMake aliases in the same change. Organize files by
   responsibility. Keep hot paths free of redundant edge-case checks while
@@ -61,7 +64,7 @@ sentences, one action per procedural step, and consistent terminology.
   `src/`). Keep OS APIs, file and network I/O, environment access, clocks, CPU
   intrinsics, inline assembly, and manual ISA dispatch outside the library. Set
   platform, architecture, ISA, and backend options in CMake and presets. Build
-  the JIT host target in `src/runtime/`.
+  the JIT host target in `src/core/runtime/`.
 - Package by platform, architecture, and backend. Record the ABI compatibility
   baseline and verify GPU driver requirements. Keep compiler flags conditional
   by toolchain and platform. Ensure installed binaries and archives leak zero
@@ -88,13 +91,15 @@ sentences, one action per procedural step, and consistent terminology.
 3. **Share one algorithm graph.** Reuse a single Halide algorithm definition
    across the AOT Generator, JIT execution, and stage benchmarks. Keep the
    algorithm separate from its schedule.
-4. **Use shared runtime primitives.** Validate and invoke kernels through
-   `runtime::resolve`, `runtime::require_destination`, `runtime::require_host` and
-   `runtime::ExecutionScope` (see [docs/runtime.md](docs/runtime.md)).
+4. **Use shared runtime primitives.** Declare `Signal` and `CompatibleBuffer`
+   constraints in the public header. Instantiate the supported layouts in the
+   implementation. Choose `runtime::run_same_length` or `runtime::run_resizing`.
+   Use `CallContext` for host controls, output ownership and kernel submission
+   (see [docs/runtime.md](docs/runtime.md)).
    Use the [pipeline template](cmake/VdspPipelines.cmake) to generate AOT selectors
    and a separate JIT cache for each variant, sample type and backend.
 5. **Register CMake variants declaratively.** Declare operators and variants
-   with `vdsp_add_operator` and `vdsp_add_variant` in `src/<operator>/CMakeLists.txt`.
+   with `vdsp_add_operator` and `vdsp_add_variant` in `src/ops/<operator>/CMakeLists.txt`.
    Supply `CPU_TYPES`, optional `GPU_TYPES`, and operator `PARAMS`. Register the
    Halide Generator as `vdsp_<name>` with a `sample_type` `GeneratorParam`, and
    keep generated headers and objects inside the build directory.
@@ -124,7 +129,7 @@ ctest --test-dir build/linux-x64-release --output-on-failure
 # Pass repeatable --variant '<params>' flags when an operator defines custom GeneratorParams.
 python3 .agents/skills/vdsp-operator-workflow/scripts/audit_operator.py \
     --operator <operator> \
-    --generator-bin build/linux-x64-release/src/<operator>/<operator>_generator \
+    --generator-bin build/linux-x64-release/src/ops/<operator>/<operator>_generator \
     --shared-lib build/linux-x64-release/libvdsp.so \
     --out-dir build/audit-<operator>
 ```

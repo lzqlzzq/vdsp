@@ -65,7 +65,7 @@ std::vector<double> reference(const std::vector<double> &x,
     std::vector<double> y(n, 0.0);
     double d1 = 0.0, d2 = 0.0;
     size_t nextBoundary = 0;
-    auto runPiece = [&](size_t begin, size_t end) {
+    auto run_subchunk = [&](size_t begin, size_t end) {
         const size_t len = end - begin;
         double logSum = 0.0;
         for (size_t i = 0; i < len; ++i) {
@@ -92,13 +92,13 @@ std::vector<double> reference(const std::vector<double> &x,
         size_t prev = 0;
         while (nextBoundary < indices.size() && indices[nextBoundary] < pos + len) {
             const size_t rel = indices[nextBoundary] - pos;
-            runPiece(pos + prev, pos + rel);
+            run_subchunk(pos + prev, pos + rel);
             d1 = 0.0;
             d2 = 0.0;
             prev = rel;
             ++nextBoundary;
         }
-        runPiece(pos + prev, pos + len);
+        run_subchunk(pos + prev, pos + len);
     }
     return y;
 }
@@ -309,7 +309,7 @@ void testInPlace(double sf, const char *label) {
     auto &result = (vdsp::biquad::lowpass_(alignedBuf, cutoffBuffer, sf, Q, 256));
     check(&result == &alignedBuf && result.buffer().data() == data &&
               std::memcmp(data, expectedAligned.data(), n * sizeof(T)) == 0,
-          std::string(label) + " in-place varlen aligned (numCross == 0)");
+          std::string(label) + " in-place varlen aligned (no split chunks)");
 }
 
 template<typename T>

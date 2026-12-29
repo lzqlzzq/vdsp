@@ -26,6 +26,27 @@ concept Sample = std::same_as<T, float> || std::same_as<T, double>;
 template<BufferElement T> class Buffer;
 template<BufferElement T> class PackedBuffer;
 
+// Single sequence (Buffer<T>) or variable-length batch (PackedBuffer<T>) of float/double samples.
+template<typename S>
+concept Signal =
+    requires { typename std::remove_cvref_t<S>::value_type; } &&
+    Sample<typename std::remove_cvref_t<S>::value_type> &&
+    (std::same_as<std::remove_cvref_t<S>, Buffer<typename std::remove_cvref_t<S>::value_type>> ||
+     std::same_as<std::remove_cvref_t<S>, PackedBuffer<typename std::remove_cvref_t<S>::value_type>>);
+
+// Per-sample control buffer matching the signal's sample type:
+// - Buffer<T> signals accept Buffer<T> controls.
+// - PackedBuffer<T> signals accept either a flat Buffer<T> or a PackedBuffer<T> with matching indices.
+template<typename C, typename S>
+concept CompatibleBuffer =
+    Signal<S> && Signal<C> &&
+    std::same_as<typename std::remove_cvref_t<C>::value_type,
+                 typename std::remove_cvref_t<S>::value_type> &&
+    (std::same_as<std::remove_cvref_t<S>,
+                  PackedBuffer<typename std::remove_cvref_t<S>::value_type>> ||
+     std::same_as<std::remove_cvref_t<C>,
+                  Buffer<typename std::remove_cvref_t<S>::value_type>>);
+
 namespace detail {
 struct BufferStorage;
 void release_storage(BufferStorage *p) noexcept;

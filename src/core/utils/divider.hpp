@@ -12,7 +12,7 @@ struct Divider {
 
 // For 0 <= n < 2^31 and a positive divisor, rounding the reciprocal up
 // adds less than 1/divisor to n/divisor. Powers of two are exact.
-static constexpr Divider makeDivider(std::uint32_t divisor) {
+static constexpr Divider make_divider(std::uint32_t divisor) {
     if (divisor == 1) return {0, 0};  // The kernel returns n directly.
     const std::int32_t shift = std::bit_width(divisor) - 1;
     if (std::has_single_bit(divisor)) return {std::uint32_t{1} << 31, shift - 1};

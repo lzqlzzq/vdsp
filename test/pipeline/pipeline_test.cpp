@@ -1,5 +1,5 @@
 #include "checked_kernels.hpp"
-#include <vdsp/invoke.hpp>
+#include <vdsp/pipeline.hpp>
 
 #include <cmath>
 #include <iostream>
@@ -23,7 +23,7 @@ void exercise(Backend backend) {
         w[i] = static_cast<T>(0.5 - 0.5 * std::cos(0.034 * i));
     }
     auto run = [&](Buffer<T> &dst) -> auto & {
-        return vdsp::invoke(backend, vdsp::generated::checked_clip<T>, dst, x, w, 1.75f);
+        return vdsp::run_pipeline(backend, vdsp::kernels::checked_clip<T>, dst, x, w, 1.75f);
     };
     auto reject = [&](Buffer<T> &dst) {
         try { run(dst); }

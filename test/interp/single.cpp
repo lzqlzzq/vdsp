@@ -1,6 +1,7 @@
 // Compare both kernels with direct double-precision Kaiser-sinc evaluation.
 #include "vdsp/interp.hpp"
-#include "utils/divider.hpp"
+#include "core/utils/divider.hpp"
+#include "ops/interp/weights.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -216,7 +217,7 @@ void testTableDivider() {
     constexpr uint32_t limit = std::numeric_limits<int32_t>::max();
     std::mt19937 rng(147);
     for (uint32_t p = 1; p <= kMaxFactor; ++p) {
-        const auto [magic, shift] = vdsp::detail::makeDivider(p);
+        const auto [magic, shift] = vdsp::detail::make_divider(p);
         const auto verify = [&](uint32_t x) {
             const uint32_t high = (uint64_t(x) * magic) >> 32;
             const uint32_t quotient = p == 1 ? x : (high >> shift);
@@ -638,6 +639,11 @@ int testGpu() {
 
 int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--gpu") return testGpu();
+    const auto table = vdsp::detail::interp::cached_polyphase_table<float>(16, 4);
+    const auto farrow = vdsp::detail::interp::cached_farrow_weights<float>(16);
+    check(table.host_dirty(), "polyphase table starts host-dirty");
+    check(farrow.coef.host_dirty() && farrow.normalization.host_dirty(),
+          "both Farrow weight buffers start host-dirty");
     testTableDivider();
     testFixedPlanning();
     testFixed<float>(1e-5);

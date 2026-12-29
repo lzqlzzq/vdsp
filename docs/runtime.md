@@ -2,7 +2,7 @@
 
 Public backend selection lives in [`<vdsp/backend.hpp>`](../include/vdsp/backend.hpp).
 Internal execution, residency validation, JIT compilation caching, device
-synchronization, and error translation live in [`src/runtime/`](../src/runtime/).
+synchronization, and error translation live in [`src/core/runtime/`](../src/core/runtime/).
 
 ## Public Backend API
 
@@ -63,7 +63,7 @@ void transfer_roundtrip(vdsp::Backend backend) {
 
 ## Synchronization and Lifetime
 
-- Each operator and [custom invocation](pipelines.md) completes before return.
+- Each operator and [`vdsp::run_pipeline` call](pipelines.md) completes before return.
   `runtime::ExecutionScope` retains GPU buffer descriptors and a separate error
   context per submission in stable deques. It checks asynchronous errors after
   `runtime::finish` synchronizes the output. On failure it drains pending work
@@ -93,7 +93,7 @@ behind the same public headers and `vdsp::vdsp` CMake target:
   ahead of the `SSE2` baseline (`x86-64-{linux,osx}-avx-avx2-fma;x86-64-{linux,osx}`);
   arm64 presets target NEON. Always place the baseline CPU target last in
   `VDSP_AOT_TARGETS`.
-- **JIT compilation cache** — A generated selector keeps a
+- **JIT compilation cache** — A `vdsp::kernels` selector keeps a
   `runtime::JitGeneratorSlot` per variant and sample type. The slot serializes
   compilation and caches successful callables by backend. It uses the host
   CPU features and the requested GPU feature.
@@ -111,7 +111,32 @@ behind the same public headers and `vdsp::vdsp` CMake target:
   `Halide::JITUserContext` with the same error handling. Concurrent calls
   on independent buffers are thread-safe.
 
-## Internal Operator Primitives (`src/runtime/`)
+## Internal Operator Primitives (`src/core/runtime/`)
+
+[operator.hpp](../src/core/runtime/operator.hpp) adapts [signals and controls](buffer.md)
+to the runtime. Use `run_same_length` for filters and `run_resizing` for
+interpolation. The dispatcher validates the input and creates a
+`CallContext<T>`. It commits the result after the callback returns.
+
+1. Use `ctx.require_host_input` to validate each control. Read its host span.
+2. Plan the output. For resizing calls, pass the new starts to
+   `ctx.set_output_indices` before calling `ctx.ensure_output`.
+3. Call `ctx.enqueue` with the output, typed selector and remaining arguments.
+   The context supplies the signal. It preserves the flags of buffer arguments.
+4. Use `ctx.sync_wave` when an intermediate metadata limit requires completion.
+
+Each call to `ctx.scratch_buffer<U>(width, height)` returns a host-dirty buffer.
+CPU requests of up to 4,194,304 elements use separate thread-local slots,
+including repeated requests for the same type. Fill each view before use.
+Finish all reads and writes before `ctx.sync_wave()` or the end of the call.
+The next wave reuses the slots without allocating if their capacity suffices.
+Larger requests and GPU metadata use owned storage. CPU vector views borrow
+the vector through the synchronous kernel call. GPU submissions retain
+metadata through completion. The context writes directly when the operator permits
+aliasing or the destination is disjoint. Otherwise it copies back a temporary.
+Custom pipelines use [`<vdsp/pipeline.hpp>`](../include/vdsp/pipeline.hpp)
+and pass a `vdsp::kernels` selector to `vdsp::run_pipeline`. The destination
+must be disjoint from all inputs.
 
 | Helper | Responsibility |
 |---|---|

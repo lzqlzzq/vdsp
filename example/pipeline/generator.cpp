@@ -1,4 +1,4 @@
-#include <vdsp/halide/ir.hpp>
+#include <Halide.h>
 
 namespace {
 class Fused : public Halide::Generator<Fused> {
@@ -20,7 +20,15 @@ public:
         Func weighted, clipped;
         weighted(i) = x(i) * window(i) * cast(sample_type, gain);
         clipped(i) = weighted(i) / (1 + abs(weighted(i)));
-        vdsp::halide::schedule_1d(clipped, i, x.dim(0).extent(), sample_type, get_target());
+        Var tile, lane;
+        clipped.compute_root().bound(i, 0, x.dim(0).extent());
+        if (get_target().has_gpu_feature()) {
+            clipped.gpu_tile(i, tile, lane, 128, TailStrategy::GuardWithIf);
+        } else {
+            clipped.split(i, tile, lane, 4096, TailStrategy::GuardWithIf)
+                .parallel(tile)
+                .vectorize(lane, get_target().natural_vector_size(sample_type), TailStrategy::GuardWithIf);
+        }
         output = clipped;
         output.dim(0).set_bounds(0, x.dim(0).extent());
         window.dim(0).set_bounds(0, x.dim(0).extent());
