@@ -1,0 +1,153 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: AOT build configuration
+        type: choice
+        options: [all, Release, Debug]
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: ${{ matrix.platform }}-${{ matrix.build }} (AOT)
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux-x64, osx-arm64]
+        build: >-
+          ${{ fromJSON(inputs.build_type == 'all' && '["release","debug"]' ||
+                       inputs.build_type == 'Debug' && '["debug"]' || '["release"]') }}
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            gpu: ''
+          - platform: osx-arm64
+            runner: macos-26
+            gpu: metal
+
+    defaults:
+      run:
+        shell: bash
+    env:
+      PRESET: ${{ matrix.platform }}-${{ matrix.build }}
+      CCACHE_DIR: ${{ github.workspace }}/build/ccache
+      CCACHE_MAXSIZE: 1G
+      CCACHE_COMPILERCHECK: content
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+
+      - name: Install build tools
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update
+            sudo apt-get install -y ccache
+          else
+            brew install ccache
+          fi
+          uv venv --python 3.12 "$RUNNER_TEMP/toolchain"
+          source "$RUNNER_TEMP/toolchain/bin/activate"
+          uv pip install cmake==4.5.1 ninja==1.13.2
+          uv pip install --default-index https://pypi.halide-lang.org/simple halide-llvm==22.1.8
+          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            halide-llvm --bindir >> "$GITHUB_PATH"
+          fi
+
+      - name: Record toolchain
+        id: tools
+        run: |
+          uname -a
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            system_profiler SPDisplaysDataType
+          else
+            lscpu
+          fi
+          cmake --version
+          ninja --version
+          clang++ --version
+          llvm_version=$(halide-llvm --version)
+          echo "LLVM $llvm_version"
+          git submodule status
+          compiler=$(clang++ --version | shasum -a 256 | cut -d' ' -f1)
+          halide=$(git rev-parse HEAD:3rdparty/Halide)
+          echo "cache=ccache-$PRESET-$llvm_version-$compiler-$halide" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.tools.outputs.cache }}-${{ github.sha }}
+          restore-keys: |
+            ${{ steps.tools.outputs.cache }}-
+
+      - name: Configure
+        run: |
+          mkdir -p build/reports
+          # Native builds must run Halide's host tools. Clear the Linux preset's cross-compilation hint.
+          cmake --preset "$PRESET" -UCMAKE_SYSTEM_NAME \
+            -DHalide_LLVM_ROOT="$(halide-llvm --prefix)" \
+            -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DVDSP_GPU_BACKENDS="${{ matrix.gpu }}" \
+            -DVDSP_BUILD_EXAMPLES=OFF -DVDSP_BUILD_BENCHMARKS=OFF \
+            2>&1 | tee build/reports/configure.log
+
+      - name: Build
+        id: build
+        run: cmake --build --preset "$PRESET" --parallel 2 2>&1 | tee build/reports/build.log
+
+      - name: Test CPU
+        run: |
+          ctest --test-dir "build/$PRESET" -L '^cpu$' --no-tests=error --output-on-failure \
+            --output-junit "$PWD/build/reports/cpu.xml" --output-log "$PWD/build/reports/cpu.log"
+
+      - name: Test Metal
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.gpu == 'metal' }}
+        run: |
+          ctest --test-dir "build/$PRESET" -L '^gpu$' --no-tests=error --output-on-failure \
+            --output-junit "$PWD/build/reports/metal.xml" --output-log "$PWD/build/reports/metal.log"
+
+      - name: Check test reports
+        shell: python
+        run: |
+          import xml.etree.ElementTree as ET
+
+          for suite in ["cpu", "${{ matrix.gpu }}"]:
+              if not suite:
+                  continue
+              tests = ET.parse(f"build/reports/{suite}.xml").findall("testcase")
+              if not tests:
+                  raise SystemExit(f"No tests ran for {suite}")
+              for test in tests:
+                  if test.find("skipped") is not None or test.get("status") == "notrun":
+                      raise SystemExit(f"Unexpected skip in {suite} for {test.get('name')}")
+
+      - name: Show cache statistics
+        if: ${{ !cancelled() && steps.build.outcome != 'skipped' }}
+        run: ccache --show-stats
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: reports-${{ env.PRESET }}
+          path: build/reports/
+          retention-days: 7

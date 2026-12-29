@@ -19,7 +19,7 @@ test the CPU-only Release configuration with:
 
 ```sh
 git submodule update --init 3rdparty/Halide
-cmake --preset linux-x64-release -DVDSP_GPU_BACKENDS=
+cmake --preset linux-x64-release -UCMAKE_SYSTEM_NAME -DCMAKE_CXX_SCAN_FOR_MODULES=OFF -DVDSP_GPU_BACKENDS=
 cmake --build --preset linux-x64-release -j
 ctest --test-dir build/linux-x64-release --output-on-failure
 ```
@@ -49,6 +49,29 @@ target.
 `vdsp::backend_enabled()` reports compiled backend support. Configured GPU
 tests require a working device and driver at run time; excluded GPU backends
 are skipped in CTest (`exit 77`).
+
+### Continuous Integration
+
+The [CI workflow](.github/workflows/ci.yml) runs AOT Release builds for pull
+requests to `main`. Select **Run workflow** to run Release, Debug, or both
+configurations (the default). Pushes do not trigger a separate run.
+
+| Runner | Preset prefix | CTest labels |
+|---|---|---|
+| Ubuntu 24.04 x86-64 | `linux-x64` | `cpu` |
+| macOS 26 arm64 | `osx-arm64` | `cpu`, `gpu` (Metal) |
+
+CI runs each backend in a separate step. Each selected suite must contain
+tests and run without skips. Download the `reports-<preset>` artifact for
+the build logs, CTest logs, and JUnit reports.
+
+Use `-L` to select a backend. Add a second `-L` to select a module
+(`buffer`, `runtime`, `biquad`, `fir`, `interp`, or `pipeline`).
+
+```sh
+ctest --test-dir build/linux-x64-release -L '^cpu$' --no-tests=error --output-on-failure
+ctest --test-dir build/osx-arm64-release -L '^gpu$' -L '^fir$' --no-tests=error --output-on-failure
+```
 
 ## Usage and Documentation
 

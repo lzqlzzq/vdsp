@@ -7,4 +7,5 @@ endif()
 
 add_test(NAME biquad_test COMMAND biquad_test)
 add_test(NAME biquad_gpu_test COMMAND biquad_test --gpu)
-set_tests_properties(biquad_gpu_test PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(biquad_test PROPERTIES LABELS "cpu;biquad")
+set_tests_properties(biquad_gpu_test PROPERTIES LABELS "gpu;biquad" SKIP_RETURN_CODE 77)
