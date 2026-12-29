@@ -312,6 +312,11 @@ PipelineGraph build_algorithm(const Target &target, const auto &in) {
     graph.chunkStateF = Func("chunkStateF");
     graph.chunkStateF(c) = Tuple(ac(graph.chunkState(c)[0]), ac(graph.chunkState(c)[1]));
 
+    // Widen the input sample before strict_float visits the recurrence (ADR 0003).
+    // Leave rerunSample inlined so no extra buffer is allocated.
+    Func rerunSample("rerunSample");
+    rerunSample(n) = ac(x(n));
+
     // Store d1 and d2 in the last two output slots until the final update.
     // Scatter reads both states before either write. For length one, the slots coincide.
     auto rerun = [&](Func y, Var block, Expr chunk, bool split) {
@@ -324,7 +329,7 @@ PipelineGraph build_algorithm(const Target &target, const auto &in) {
 
         auto step = [&](Expr pos, Expr d1, Expr d2) {
             const Expr sample = chunkStart(chunk) + pos;
-            const Expr xx = ac(x(unsafe_promise_clamped(select(sample < N, sample, N - 1), 0, N - 1)));
+            const Expr xx = rerunSample(unsafe_promise_clamped(select(sample < N, sample, N - 1), 0, N - 1));
             Expr b = cb0(chunk), bOne = cb1(chunk), aOne = ca1(chunk), aTwo = ca2(chunk);
             if (split) {
                 const Expr id =
