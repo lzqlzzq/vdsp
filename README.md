@@ -61,9 +61,12 @@ configurations (the default). Pushes do not trigger a separate run.
 | Ubuntu 24.04 x86-64 | `linux-x64` | `cpu` |
 | macOS 26 arm64 | `osx-arm64` | `cpu`, `gpu` (Metal) |
 
-CI runs each backend in a separate step. Each selected suite must contain
-tests and run without skips. Download the `reports-<preset>` artifact for
-the build logs, CTest logs, and JUnit reports.
+CI checks the backend and module labels of every registered test. Each
+selected suite must run all its tests without skips. Linux also checks the
+saved SciPy and NumPy references with `uv run test/numerical.py --check`.
+Run `uv run test/numerical.py` to regenerate them. Download the
+`reports-<preset>` artifact for the build logs, CTest inventory, test logs,
+and JUnit reports.
 
 Use `-L` to select a backend. Add a second `-L` to select a module
 (`buffer`, `runtime`, `biquad`, `fir`, `interp`, or `pipeline`).
