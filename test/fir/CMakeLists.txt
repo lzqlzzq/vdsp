@@ -1,5 +1,8 @@
 add_executable(fir_test test.cpp)
 target_link_libraries(fir_test PRIVATE vdsp::vdsp Threads::Threads)
+if(NOT MSVC)
+    target_compile_options(fir_test PRIVATE -Wall -Wextra -Wpedantic)
+endif()
 add_test(NAME fir_test COMMAND fir_test)
 add_test(NAME fir_gpu_test COMMAND fir_test --gpu)
 set_tests_properties(fir_test PROPERTIES LABELS "cpu;fir")
