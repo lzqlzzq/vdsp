@@ -65,7 +65,7 @@ struct Probe {
     halide_buffer_t *metadata = nullptr;
 };
 
-bool frame_failure(int failAt) {
+bool frame_failure(int count, bool failSubmission) {
     Probe probe;
     halide_device_interface_t device{};
     device.device_sync = [](void *, halide_buffer_t *buf) {
@@ -92,7 +92,7 @@ bool frame_failure(int failAt) {
     input.raw_buffer()->device_interface = &device;
     try {
         vdsp::runtime::ExecutionScope frame(vdsp::Backend::Metal);
-        for (int i = 0; i <= failAt; ++i) {
+        for (int i = 0; i < count; ++i) {
             Halide::Runtime::Buffer<int> metadata(1);
             auto *arg = frame.metadata(metadata);
             frame.submit(output, input, [&](auto &context) {
@@ -106,20 +106,26 @@ bool frame_failure(int failAt) {
                 }
                 arg->device = input.raw_buffer()->device;
                 arg->device_interface = &device;
-                if (i == failAt) throw std::runtime_error("injected submission failure");
+                if (failSubmission && i == count - 1)
+                    throw std::runtime_error("injected submission failure");
                 output.raw_buffer()->device = input.raw_buffer()->device;
                 output.raw_buffer()->device_interface = &device;
             });
         }
-    } catch (const std::runtime_error &) {
-        return probe.syncs == 1 && probe.releases == failAt + 1 && !probe.premature;
+        frame.sync("probe", output.raw_buffer());
+    } catch (const std::runtime_error &error) {
+        const auto expected = failSubmission ? "injected submission failure" : "delayed completion";
+        return std::string(error.what()).find(expected) != std::string::npos &&
+               probe.syncs == 1 && probe.releases == count && !probe.premature;
     }
     return false;
 }
 }  // namespace
 
 int main() {
-    if (!check_staging() || !frame_failure(0) || !frame_failure(16)) return 1;
+    if (!check_staging() || !frame_failure(1, true) || !frame_failure(17, true) ||
+        !frame_failure(17, false))
+        return 1;
     std::atomic<int> failures{0};
     std::vector<std::thread> threads;
     for (int worker = 0; worker < 4; ++worker) {
