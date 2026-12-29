@@ -2,15 +2,15 @@
 
 Include [`<vdsp/biquad.hpp>`](../../include/vdsp/biquad.hpp). Use `vdsp::biquad::lowpass`,
 `vdsp::biquad::highpass`, and `vdsp::biquad::filter` with `vdsp::biquad::Type`
-(`Type::LowPass`, `Type::HighPass`). All biquad stages preserve length
-(`preserves_length = true`) and accept both `vdsp::Buffer<T>` and
+(`Type::LowPass`, `Type::HighPass`). All functions preserve length
+and accept both `vdsp::Buffer<T>` and
 `vdsp::PackedBuffer<T>`. AOT and JIT share the same algorithm and API.
 
 ```cpp
 #include <vdsp/biquad.hpp>
 
-auto y = (x | vdsp::biquad::lowpass(cutOff, 48000.0, 0.707, 256)).eval();
-x |= vdsp::biquad::highpass(cutOff, 48000.0, 0.707, 256);
+auto y = vdsp::biquad::lowpass(x, cutOff, 48000.0, 0.707, 256);
+vdsp::biquad::highpass_(x, cutOff, 48000.0, 0.707, 256);
 ```
 
 ## Inputs and outputs
@@ -22,10 +22,14 @@ positive frequency in Hz. Sample rate `sf` and `Q` must be finite and positive.
 Chunk size must be in `[1, INT32_MAX - 1]` and the padded extent must fit in a
 signed 32-bit index.
 
-Each evaluation starts from zero state. Out-of-place `.eval()` uses the direct
-2D flattened kernel when no crossing chunks occur. In-place `|=` and `.eval_into()`
-use the alias-safe gather kernel (`biquad_gather` / `biquad_varlen`), preserving
-the caller's allocation without reallocating.
+Each call starts from zero state. Supply the type after the chunk size for
+`filter` and `filter_`. An optional final backend overrides input inference.
+Without crossing chunks, allocating calls flatten the two-dimensional direct
+output to the sample count. The `filter_`, `lowpass_` and `highpass_` functions
+write the original signal allocation and return it by reference. They use
+`biquad_gather` for aligned chunks and `biquad_varlen` for crossing chunks.
+Cutoff storage can overlap the signal. The mean logarithms and chunk outputs
+are complete before the final gather starts.
 
 ## Coefficients and state
 
@@ -57,4 +61,4 @@ design and boundary scans. CPU reference tests require relative RMS error below
 Supply a current host signal for CPU or a device-resident `float` signal on the
 selected GPU. Every backend reads the cutoff buffer on the host. Invalid inputs
 raise `std::invalid_argument`; execution or synchronization failures raise
-`std::runtime_error`. See [expr.md](../expr.md) and [runtime.md](../runtime.md).
+`std::runtime_error`. See [runtime.md](../runtime.md).

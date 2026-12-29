@@ -1,0 +1,3 @@
+add_executable(pipeline_example_fused fused.cpp)
+vdsp_add_pipeline(pipeline_example_fused NAME fused SOURCES generator.cpp)
+vdsp_add_pipeline_variant(pipeline_example_fused fused clip CPU_TYPES float32 float64 GPU_TYPES float32)

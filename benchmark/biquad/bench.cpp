@@ -82,7 +82,7 @@ int main(int argc, char **argv) {
             auto a = Clock::now();
             bxf.copy_to_device(backend);
             auto b = Clock::now();
-            auto first = vdsp::biquad::lowpass(bxf, bcf, sf, Q, 1024).eval(backend);
+            auto first = vdsp::biquad::lowpass(bxf, bcf, sf, Q, 1024, backend);
             auto c = Clock::now();
             first.copy_to_host();
             std::printf("GPU f32, allocating, N=%zu L=1024: setup/upload %.2f ms, first call %.2f ms, "
@@ -96,7 +96,7 @@ int main(int argc, char **argv) {
                         bxf.set_host_dirty();
                         bxf.copy_to_device(backend);
                     }
-                    auto y = vdsp::biquad::lowpass(bxf, bcf, sf, Q, 1024).eval(backend);
+                    auto y = vdsp::biquad::lowpass(bxf, bcf, sf, Q, 1024, backend);
                     if (transfers) y.copy_to_host();
                     times.push_back(elapsedMs(begin, Clock::now()));
                 }
@@ -109,9 +109,9 @@ int main(int argc, char **argv) {
         }
 
         auto cold = Clock::now();
-        (void)vdsp::biquad::lowpass(bx, bc, sf, Q, 1024).eval();
+        (void)vdsp::biquad::lowpass(bx, bc, sf, Q, 1024);
         auto coldFloat = Clock::now();
-        (void)vdsp::biquad::lowpass(bxf, bcf, sf, Q, 1024).eval();
+        (void)vdsp::biquad::lowpass(bxf, bcf, sf, Q, 1024);
         std::printf("CPU first call: f64 %.2f ms, f32 %.2f ms\n", elapsedMs(cold, coldFloat),
                     elapsedMs(coldFloat, Clock::now()));
 
@@ -126,9 +126,9 @@ int main(int argc, char **argv) {
         for (size_t chunk : {size_t(64), size_t(128), size_t(256), size_t(512), size_t(1024),
                              size_t(2048), size_t(4096)}) {
             auto a = Clock::now();
-            auto yd = vdsp::biquad::lowpass(bx, bc, sf, Q, chunk).eval();
+            auto yd = vdsp::biquad::lowpass(bx, bc, sf, Q, chunk);
             auto b = Clock::now();
-            auto yf = vdsp::biquad::lowpass(bxf, bcf, sf, Q, chunk).eval();
+            auto yf = vdsp::biquad::lowpass(bxf, bcf, sf, Q, chunk);
             auto c = Clock::now();
             (void)yd;
             (void)yf;
@@ -152,12 +152,12 @@ int main(int argc, char **argv) {
                 return elapsedMs(a, b) / reps;
             };
             restore();
-            auto check = vdsp::biquad::lowpass(work, bc, sf, Q, chunk).eval();
+            auto check = vdsp::biquad::lowpass(work, bc, sf, Q, chunk);
             const double allocMs = measure([&] {
-                auto y = vdsp::biquad::lowpass(work, bc, sf, Q, chunk).eval();
+                auto y = vdsp::biquad::lowpass(work, bc, sf, Q, chunk);
                 (void)y;
             });
-            work |= vdsp::biquad::lowpass(bc, sf, Q, chunk);
+            vdsp::biquad::lowpass_(work, bc, sf, Q, chunk);
             double maxDiff = 0.0;
             for (size_t i = 0; i < n; ++i) {
                 maxDiff = std::max(maxDiff, std::fabs(work[i] - check[i]));
@@ -165,7 +165,7 @@ int main(int argc, char **argv) {
             const double copyOnlyMs = measure([&] { restore(); });
             const double withCopyMs = measure([&] {
                 restore();
-                work |= vdsp::biquad::lowpass(bc, sf, Q, chunk);
+                vdsp::biquad::lowpass_(work, bc, sf, Q, chunk);
             });
             std::printf("L=%4zu  allocating %6.2f ms   in-place %6.2f ms (copy %.2f ms excluded, "
                         "max diff %.2g)\n",
@@ -186,13 +186,13 @@ int main(int argc, char **argv) {
         }
         vdsp::PackedBuffer<double> bvx(toBuffer(vx), indices);
         auto bvc = toBuffer(vc);
-        (void)(bvx | vdsp::biquad::lowpass(bvc, sf, Q, 512)).eval();
+        (void)vdsp::biquad::lowpass(bvx, bvc, sf, Q, 512);
         std::printf("\nvarlen %d x %.0f s (%.0f s total), f64\n", numSeq,
                     static_cast<double>(seqLen) / sf, static_cast<double>(vx.size()) / sf);
         std::printf("%8s %12s %16s\n", "chunk", "f64 [ms]", "x realtime");
         for (size_t chunk : {size_t(128), size_t(256), size_t(512), size_t(1024)}) {
             auto a = Clock::now();
-            auto y = (bvx | vdsp::biquad::lowpass(bvc, sf, Q, chunk)).eval();
+            auto y = vdsp::biquad::lowpass(bvx, bvc, sf, Q, chunk);
             auto b = Clock::now();
             (void)y;
             const double ms = elapsedMs(a, b);

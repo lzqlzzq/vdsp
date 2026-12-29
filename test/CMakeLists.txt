@@ -1,7 +1,6 @@
 add_subdirectory(buffer)
-add_subdirectory(pointwise)
-add_subdirectory(expr)
 add_subdirectory(biquad)
 add_subdirectory(interp)
 add_subdirectory(runtime)
 add_subdirectory(fir)
+add_subdirectory(pipeline)

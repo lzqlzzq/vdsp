@@ -13,18 +13,8 @@ void vdsp::runtime::ErrorContext::record(const char *text) {
 
 #if VDSP_USE_JIT
 #include "jit.hpp"
+#include "vdsp/halide/jit.hpp"
 #else
-// Halide multi-target wrappers call the unprefixed feature probe. Route it
-// to the package runtime without exporting a second Halide entry point.
-extern "C" int vdsp_rt_can_use_target_features(int count, const uint64_t *features);
-extern "C"
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((visibility("hidden")))
-#endif
-int halide_can_use_target_features(int count, const uint64_t *features) {
-    return vdsp_rt_can_use_target_features(count, features);
-}
-
 extern "C" void vdsp_rt_error(void *context, const char *message) {
     if (!context) return;
     static_cast<vdsp::runtime::ErrorContext *>(context)->record(message);
@@ -53,7 +43,7 @@ bool backend_enabled(Backend backend) noexcept {
 }
 #if VDSP_USE_JIT
 const halide_device_interface_t *device_interface(Backend backend) {
-    const auto target = runtime::target_for(backend);
+    const auto target = runtime::generator_target(backend);
     if (backend == Backend::Cpu) return nullptr;
     return Halide::get_device_interface_for_device_api(
         Halide::get_default_device_api_for_target(target), target, "vdsp::device_interface");
@@ -79,20 +69,6 @@ const halide_device_interface_t *device_interface(Backend backend) {
 }  // namespace vdsp
 
 namespace vdsp::runtime {
-#if VDSP_USE_JIT
-Halide::Target target_for(Backend backend) {
-    if (!backend_enabled(backend)) throw std::invalid_argument("vdsp: backend not built");
-    auto target = Halide::get_host_target();
-    switch (backend) {
-    case Backend::Cpu: break;
-    case Backend::Metal: target.set_feature(Halide::Target::Metal); break;
-    case Backend::Cuda: target.set_feature(Halide::Target::CUDA); break;
-    case Backend::OpenCL: target.set_feature(Halide::Target::OpenCL); break;
-    }
-    return target;
-}
-#endif
-
 [[noreturn]] void fail(const char *op, Backend backend, const char *stage, const std::string &message) {
     const char *name = backend == Backend::Cpu ? "CPU" : backend == Backend::Metal ? "Metal" :
                        backend == Backend::Cuda ? "CUDA" : "OpenCL";

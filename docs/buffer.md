@@ -1,15 +1,15 @@
 # Buffers and Packed Batches
 
 Public 1D storage types live in [`<vdsp/buffer.hpp>`](../include/vdsp/buffer.hpp)
-and are implemented in [`src/buffer/`](../src/buffer/). They hide
-`<HalideBuffer.h>` completely from public headers and installed packages.
+and are implemented in [`src/buffer/`](../src/buffer/). The buffer header uses a forward declaration for
+the Halide device interface. The [invocation API](pipelines.md) uses the
+packaged Halide runtime headers.
 
 ## Supported Element Types
 
 - `BufferElement<T>`: `float`, `double`, `std::int32_t`, `std::uint32_t`,
   `std::int64_t`, `std::uint64_t`.
-- `Sample<T>`: `float`, `double` (required for DSP expressions and arithmetic).
-- `ArithmeticScalar<S>`: any arithmetic scalar except `bool`.
+- `Sample<T>`: `float`, `double` (required for the three DSP operators).
 
 Every `Buffer<T>` is nonempty, 1D, contiguous, and zero-based with length in
 `[1, INT32_MAX]`.
@@ -39,9 +39,9 @@ vdsp::Buffer<float> view(owned.data(), 512, true);  // zero-copy external view (
 Validation and device failures leave input sample buffers and sequence lists
 intact. A moved vector of starts can already be consumed when the by-value
 `indices` parameter is constructed. Keep external memory alive through the
-last use of every view and expression that refers to it. An rvalue batch
+last use of every view that refers to it. An rvalue batch
 returns its buffer and starts by value. Transfer calls on rvalues also
-return by value so subsequent lazy operations can own the result.
+return by value.
 
 ## Sequence-Start Indexing (`indices`)
 
@@ -72,7 +72,16 @@ is too short and `std::out_of_range` for an unknown sequence.
 
 Derived views share host and device dirty ranges. A transfer updates only
 the covered samples. Download pending device edits before writing host data.
-If a view spans both host and device edits, dirty queries, evaluation and
+If a view spans both host and device edits, dirty queries, operator calls and
 transfers throw `std::invalid_argument`. Synchronize the modified slices
 separately before using the combined view. Independently wrapped pointers
 do not share this tracking.
+
+
+## Destination reuse
+
+Use FIR and biquad functions ending in `_` to write the input allocation.
+Use `interp::sinc_into` with an output of the planned size and sequence starts.
+Each function returns the destination by reference. The write updates only
+the destination range. Validation precedes execution. A device failure can
+leave a partial write. See [runtime](runtime.md) for residency rules.

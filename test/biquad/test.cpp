@@ -159,7 +159,7 @@ void testConstantCutoff(double sf, double tolerance, const char *label) {
 
     for (size_t chunk : {size_t(1), size_t(7), size_t(64), size_t(128), size_t(256),
                          size_t(1024), size_t(48000), size_t(50000)}) {
-        auto out = vdsp::biquad::lowpass(toBuffer(signal), toBuffer(cutoff), sf, Q, chunk).eval();
+        auto out = vdsp::biquad::lowpass(toBuffer(signal), toBuffer(cutoff), sf, Q, chunk);
         auto ref = reference(toDouble(signal), toDouble(cutoff), sf, Q, chunk, Type::LowPass);
         const double rel = relativeRms(ref, toVector(out));
         check(rel < tolerance, std::string(label) + " LowPass constant cutoff chunk=" +
@@ -173,9 +173,9 @@ void testChunkSizeInvariance(double sf, double tolerance, const char *label) {
     const double Q = 1.0 / std::sqrt(2.0);
     auto signal = makeSignal<T>(n, 0.25, 7);
     auto cutoff = makeCutoff<T>(n, 500.0, 20000.0, false);
-    auto base = toVector(vdsp::biquad::lowpass(toBuffer(signal), toBuffer(cutoff), sf, Q, 64).eval());
+    auto base = toVector(vdsp::biquad::lowpass(toBuffer(signal), toBuffer(cutoff), sf, Q, 64));
     for (size_t chunk : {size_t(1), size_t(16), size_t(128), size_t(512), size_t(1024)}) {
-        auto out = toVector(vdsp::biquad::lowpass(toBuffer(signal), toBuffer(cutoff), sf, Q, chunk).eval());
+        auto out = toVector(vdsp::biquad::lowpass(toBuffer(signal), toBuffer(cutoff), sf, Q, chunk));
         const double rel = relativeRms(toDouble(base), out);
         check(rel < tolerance, std::string(label) + " chunkSize invariance chunk=" +
                                    std::to_string(chunk) + " rel=" + std::to_string(rel));
@@ -189,14 +189,14 @@ void testSweepCutoff(double sf, double tolerance, const char *label) {
     auto signal = makeSignal<T>(n, 0.25, 11);
     auto cutoff = makeCutoff<T>(n, 20.0, 2000.0, true);
     for (size_t chunk : {size_t(64), size_t(128), size_t(256), size_t(1024)}) {
-        auto out = vdsp::biquad::lowpass(toBuffer(signal), toBuffer(cutoff), sf, Q, chunk).eval();
+        auto out = vdsp::biquad::lowpass(toBuffer(signal), toBuffer(cutoff), sf, Q, chunk);
         auto ref = reference(toDouble(signal), toDouble(cutoff), sf, Q, chunk, Type::LowPass);
         const double rel = relativeRms(ref, toVector(out));
         check(rel < tolerance, std::string(label) + " LowPass sweep chunk=" +
                                    std::to_string(chunk) + " rel=" + std::to_string(rel));
     }
     for (size_t chunk : {size_t(128), size_t(256)}) {
-        auto out = vdsp::biquad::highpass(toBuffer(signal), toBuffer(cutoff), sf, Q, chunk).eval();
+        auto out = vdsp::biquad::highpass(toBuffer(signal), toBuffer(cutoff), sf, Q, chunk);
         auto ref = reference(toDouble(signal), toDouble(cutoff), sf, Q, chunk, Type::HighPass);
         const double rel = relativeRms(ref, toVector(out));
         check(rel < tolerance, std::string(label) + " HighPass sweep chunk=" +
@@ -214,7 +214,7 @@ void testVarlen(double sf, double tolerance, const char *label) {
     PackedBuffer<T> px(toBuffer(signal), indices);
     auto cut = toBuffer(cutoff);
     for (size_t chunk : {size_t(64), size_t(256), size_t(1024)}) {
-        auto out = (px | vdsp::biquad::lowpass(cut, sf, Q, chunk)).eval();
+        auto out = vdsp::biquad::lowpass(px, cut, sf, Q, chunk);
         auto ref = reference(toDouble(signal), toDouble(cutoff), sf, Q, chunk, Type::LowPass, indices);
         const double rel = relativeRms(ref, toVector(out.buffer()));
         check(rel < tolerance, std::string(label) + " varlen chunk=" +
@@ -238,7 +238,7 @@ void testVarlenManyResets(double sf, double tolerance, const char *label) {
     PackedBuffer<T> px(toBuffer(signal), indices);
     auto cut = toBuffer(cutoff);
     for (size_t chunk : {size_t(4), size_t(16), size_t(64), size_t(256)}) {
-        auto out = (px | vdsp::biquad::lowpass(cut, sf, Q, chunk)).eval();
+        auto out = vdsp::biquad::lowpass(px, cut, sf, Q, chunk);
         auto ref = reference(toDouble(signal), toDouble(cutoff), sf, Q, chunk, Type::LowPass, indices);
         const double rel = relativeRms(ref, toVector(out.buffer()));
         check(rel < tolerance, std::string(label) + " many resets chunk=" +
@@ -256,7 +256,7 @@ void testVarlenMatchesPerSequence(double sf, double tolerance, const char *label
     const size_t chunk = 256;
     PackedBuffer<T> px(toBuffer(signal), indices);
     auto concatenated =
-        toVector((px | vdsp::biquad::lowpass(toBuffer(cutoff), sf, Q, chunk)).eval().buffer());
+        toVector(vdsp::biquad::lowpass(px, toBuffer(cutoff), sf, Q, chunk).buffer());
 
     for (size_t s = 0; s < indices.size(); ++s) {
         const size_t begin = indices[s];
@@ -266,7 +266,7 @@ void testVarlenMatchesPerSequence(double sf, double tolerance, const char *label
         std::vector<T> cs(cutoff.begin() + static_cast<long>(begin),
                           cutoff.begin() + static_cast<long>(end));
         auto isolated =
-            toVector(vdsp::biquad::lowpass(toBuffer(xs), toBuffer(cs), sf, Q, chunk).eval());
+            toVector(vdsp::biquad::lowpass(toBuffer(xs), toBuffer(cs), sf, Q, chunk));
         const double rel = relativeRms(toDouble(isolated),
                                        std::vector<T>(concatenated.begin() + static_cast<long>(begin),
                                                       concatenated.begin() + static_cast<long>(end)));
@@ -283,10 +283,10 @@ void testInPlace(double sf, const char *label) {
     auto cutoff = makeCutoff<T>(n, 80.0, 4000.0, true);
     auto cutoffBuffer = toBuffer(cutoff);
     for (size_t chunk : {size_t(1), size_t(128), size_t(1024)}) {
-        auto expected = toVector(vdsp::biquad::highpass(toBuffer(signal), cutoffBuffer, sf, Q, chunk).eval());
+        auto expected = toVector(vdsp::biquad::highpass(toBuffer(signal), cutoffBuffer, sf, Q, chunk));
         auto buffer = toBuffer(signal);
         auto *origPtr = buffer.data();
-        buffer |= vdsp::biquad::highpass(cutoffBuffer, sf, Q, chunk);
+        vdsp::biquad::highpass_(buffer, cutoffBuffer, sf, Q, chunk);
         check(buffer.data() == origPtr &&
                   std::memcmp(buffer.data(), expected.data(), n * sizeof(T)) == 0,
               std::string(label) + " in-place fixed chunk=" + std::to_string(chunk));
@@ -294,9 +294,9 @@ void testInPlace(double sf, const char *label) {
 
     std::vector<size_t> indices = {0, 500, 5000};
     PackedBuffer<T> px(toBuffer(signal), indices);
-    auto expectedVar = toVector((px | vdsp::biquad::lowpass(cutoffBuffer, sf, Q, 256)).eval().buffer());
+    auto expectedVar = toVector(vdsp::biquad::lowpass(px, cutoffBuffer, sf, Q, 256).buffer());
     auto *varPtr = px.buffer().data();
-    px |= vdsp::biquad::lowpass(cutoffBuffer, sf, Q, 256);
+    vdsp::biquad::lowpass_(px, cutoffBuffer, sf, Q, 256);
     check(px.buffer().data() == varPtr &&
               std::memcmp(px.buffer().data(), expectedVar.data(), n * sizeof(T)) == 0,
           std::string(label) + " in-place varlen");
@@ -304,9 +304,9 @@ void testInPlace(double sf, const char *label) {
     const std::vector<size_t> aligned = {0, 1024, 3072};
     PackedBuffer<T> alignedBuf(toBuffer(signal), aligned);
     auto expectedAligned =
-        toVector((alignedBuf | vdsp::biquad::lowpass(cutoffBuffer, sf, Q, 256)).eval().buffer());
+        toVector(vdsp::biquad::lowpass(alignedBuf, cutoffBuffer, sf, Q, 256).buffer());
     auto *data = alignedBuf.buffer().data();
-    auto &result = (alignedBuf |= vdsp::biquad::lowpass(cutoffBuffer, sf, Q, 256));
+    auto &result = (vdsp::biquad::lowpass_(alignedBuf, cutoffBuffer, sf, Q, 256));
     check(&result == &alignedBuf && result.buffer().data() == data &&
               std::memcmp(data, expectedAligned.data(), n * sizeof(T)) == 0,
           std::string(label) + " in-place varlen aligned (numCross == 0)");
@@ -319,14 +319,14 @@ void testDcGain(double sf, const char *label) {
     Buffer<T> ones(n, static_cast<T>(1.0));
     auto cutoff = toBuffer(makeCutoff<T>(n, 500.0, 20000.0, false));
 
-    auto low = vdsp::biquad::lowpass(ones, cutoff, sf, Q, 256).eval();
+    auto low = vdsp::biquad::lowpass(ones, cutoff, sf, Q, 256);
     double lowTail = 0.0;
     for (size_t i = n - 1000; i < n; ++i) lowTail += static_cast<double>(low[i]);
     lowTail /= 1000.0;
     check(std::fabs(lowTail - 1.0) < 1e-6,
           std::string(label) + " lowpass DC gain=" + std::to_string(lowTail));
 
-    auto high = vdsp::biquad::highpass(ones, cutoff, sf, Q, 256).eval();
+    auto high = vdsp::biquad::highpass(ones, cutoff, sf, Q, 256);
     double highTail = 0.0;
     for (size_t i = n - 1000; i < n; ++i) highTail += std::fabs(static_cast<double>(high[i]));
     highTail /= 1000.0;
@@ -339,7 +339,7 @@ void testDegenerateShapes(double sf, const char *label) {
     {
         auto signal = makeSignal<T>(1, 0.25, 3);
         auto cutoff = makeCutoff<T>(1, 1000.0, 20000.0, false);
-        auto out = vdsp::biquad::lowpass(toBuffer(signal), toBuffer(cutoff), sf, Q, 1).eval();
+        auto out = vdsp::biquad::lowpass(toBuffer(signal), toBuffer(cutoff), sf, Q, 1);
         check(out.size() == 1, std::string(label) + " single sample length");
     }
     {
@@ -347,7 +347,7 @@ void testDegenerateShapes(double sf, const char *label) {
         std::vector<T> cutoff = {static_cast<T>(1000.0), static_cast<T>(1000.0), static_cast<T>(1000.0)};
         std::vector<size_t> indices = {0, 1, 2};
         PackedBuffer<T> px(toBuffer(signal), indices);
-        auto out = toVector((px | vdsp::biquad::lowpass(toBuffer(cutoff), sf, Q, 2)).eval().buffer());
+        auto out = toVector(vdsp::biquad::lowpass(px, toBuffer(cutoff), sf, Q, 2).buffer());
         auto ref = reference(toDouble(signal), toDouble(cutoff), sf, Q, 2, Type::LowPass, indices);
         check(relativeRms(ref, out) < 1e-6, std::string(label) + " varlen one-sample sequences");
     }
@@ -357,7 +357,7 @@ template<typename T>
 void testChunkTails(double sf, double tolerance) {
     const auto shortSignal = makeSignal<T>(257, 0.25, 12);
     const auto shortCut = makeCutoff<T>(257, 350.0, 5000.0, true);
-    const auto out = vdsp::biquad::lowpass(toBuffer(shortSignal), toBuffer(shortCut), sf, 0.707, 256).eval();
+    const auto out = vdsp::biquad::lowpass(toBuffer(shortSignal), toBuffer(shortCut), sf, 0.707, 256);
     const auto ref = reference(toDouble(shortSignal), toDouble(shortCut), sf, 0.707, 256, Type::LowPass);
     check(relativeRms(ref, toVector(out)) < tolerance, "one-sample final chunk vs serial");
 
@@ -365,7 +365,7 @@ void testChunkTails(double sf, double tolerance) {
     for (size_t i = 0; i < wide.size(); ++i)
         wide[i] = static_cast<T>(i % 64 < 32 ? 1e36 : 1e-35);
     const auto wideSignal = makeSignal<T>(wide.size(), 0.25, 12);
-    const auto wideOut = vdsp::biquad::lowpass(toBuffer(wideSignal), toBuffer(wide), sf, 0.707, 128).eval();
+    const auto wideOut = vdsp::biquad::lowpass(toBuffer(wideSignal), toBuffer(wide), sf, 0.707, 128);
     const auto wideRef = reference(toDouble(wideSignal), toDouble(wide), sf, 0.707, 128, Type::LowPass);
     check(relativeRms(wideRef, toVector(wideOut)) < tolerance, "wide cutoff range vs serial");
 
@@ -375,13 +375,13 @@ void testChunkTails(double sf, double tolerance) {
     const std::vector<size_t> indices{0, 1, 2, 6, 7, 10, 13, 113, 255, 257, 258};
     for (size_t chunk : {1, 2, 3, 4, 5, 6, 7, 9, 13, 31, 128, 258, 259}) {
         auto x = toBuffer(signal);
-        const auto fixed = vdsp::biquad::highpass(x, cut, sf, 0.707, chunk).eval();
-        x |= vdsp::biquad::highpass(cut, sf, 0.707, chunk);
+        const auto fixed = vdsp::biquad::highpass(x, cut, sf, 0.707, chunk);
+        vdsp::biquad::highpass_(x, cut, sf, 0.707, chunk);
         check(toVector(x) == toVector(fixed), "fixed chunk tail in-place parity");
 
         PackedBuffer<T> px(toBuffer(signal), indices);
-        const auto packed = (px | vdsp::biquad::lowpass(cut, sf, 0.707, chunk)).eval();
-        px |= vdsp::biquad::lowpass(cut, sf, 0.707, chunk);
+        const auto packed = vdsp::biquad::lowpass(px, cut, sf, 0.707, chunk);
+        vdsp::biquad::lowpass_(px, cut, sf, 0.707, chunk);
         check(toVector(px.buffer()) == toVector(packed.buffer()), "packed chunk tail in-place parity");
         const auto expected =
             reference(toDouble(signal), toDouble(cutoff), sf, 0.707, chunk, Type::LowPass, indices);
@@ -409,48 +409,46 @@ void testInvalidArguments() {
 
     check(throwsInvalid([&] {
               Buffer<T> bad(99, static_cast<T>(1000));
-              (void)vdsp::biquad::lowpass(signal, bad, sf, Q, 64).eval();
+              (void)vdsp::biquad::lowpass(signal, bad, sf, Q, 64);
           }),
           "mismatched cutOff length throws");
-    check(throwsInvalid([&] { (void)vdsp::biquad::lowpass(signal, cutoff, sf, Q, 0).eval(); }),
+    check(throwsInvalid([&] { (void)vdsp::biquad::lowpass(signal, cutoff, sf, Q, 0); }),
           "chunkSize 0 throws");
-    check(throwsInvalid([&] { (void)vdsp::biquad::lowpass(signal, cutoff, 0.0, Q, 64).eval(); }),
+    check(throwsInvalid([&] { (void)vdsp::biquad::lowpass(signal, cutoff, 0.0, Q, 64); }),
           "sf 0 throws");
-    check(throwsInvalid([&] { (void)vdsp::biquad::lowpass(signal, cutoff, sf, 0.0, 64).eval(); }),
+    check(throwsInvalid([&] { (void)vdsp::biquad::lowpass(signal, cutoff, sf, 0.0, 64); }),
           "Q 0 throws");
     for (int value : {7, 256, 257, -1, -256}) {
         check(throwsInvalid([&] {
-                  (void)vdsp::biquad::filter(signal, cutoff, sf, Q, 64, static_cast<Type>(value)).eval();
+                  (void)vdsp::biquad::filter(signal, cutoff, sf, Q, 64, static_cast<Type>(value));
               }),
               "invalid type throws");
     }
     check(throwsInvalid([&] {
               Buffer<T> bad(cutoff);
               bad[3] = static_cast<T>(-1.0);
-              (void)vdsp::biquad::lowpass(signal, bad, sf, Q, 64).eval();
+              (void)vdsp::biquad::lowpass(signal, bad, sf, Q, 64);
           }),
           "negative cutOff throws");
     check(throwsInvalid([&] {
               Buffer<T> bad(cutoff);
               bad[3] = static_cast<T>(std::nan(""));
-              (void)vdsp::biquad::lowpass(signal, bad, sf, Q, 64).eval();
+              (void)vdsp::biquad::lowpass(signal, bad, sf, Q, 64);
           }),
           "NaN cutOff throws");
     check(throwsInvalid([&] {
               Buffer<T> bad(cutoff);
               bad[99] = std::numeric_limits<T>::infinity();
-              (void)vdsp::biquad::lowpass(signal, bad, sf, Q, 64).eval();
+              (void)vdsp::biquad::lowpass(signal, bad, sf, Q, 64);
           }),
           "infinite cutOff at the end throws");
     check(throwsInvalid([&] {
-              (void)vdsp::biquad::lowpass(signal, cutoff, sf, Q, 64)
-                  .eval(static_cast<Backend>(-1));
+              (void)vdsp::biquad::lowpass(signal, cutoff, sf, Q, 64, static_cast<Backend>(-1));
           }),
           "invalid backend rejected");
     check(throwsInvalid([&] {
               (void)vdsp::biquad::lowpass(signal, cutoff, sf, Q,
-                                          static_cast<std::size_t>(std::numeric_limits<int32_t>::max()))
-                  .eval();
+                                          static_cast<std::size_t>(std::numeric_limits<int32_t>::max()));
           }),
           "oversized chunk rejected");
 }
@@ -482,7 +480,7 @@ void testThreadSafety() {
             try {
                 for (int iter = 0; iter < 3; ++iter) {
                     auto out = vdsp::biquad::lowpass(toBuffer(jobs[t].signal),
-                                                     toBuffer(jobs[t].cutoff), sf, Q, chunk).eval();
+                                                     toBuffer(jobs[t].cutoff), sf, Q, chunk);
                     const double rel = relativeRms(jobs[t].expected, toVector(out));
                     if (!(rel < 1e-5)) ++failures;
                 }
@@ -512,13 +510,13 @@ void testInputAliases(Backend backend) {
             if (backend != Backend::Cpu) x.copy_to_device(backend);
             if (varlen) {
                 PackedBuffer<T> px(std::move(x), indices);
-                px |= vdsp::biquad::lowpass(cut, 48000, 0.707, 16);
+                vdsp::biquad::lowpass_(px, cut, 48000, 0.707, 16);
                 if (backend != Backend::Cpu) px.copy_to_host();
                 const double tol = backend != Backend::Cpu ? 1e-4 : (sizeof(T) == 8 ? 1e-12 : 1e-6);
                 check(relativeRms(expected, toVector(px.buffer())) < tol,
                       "in-place varlen x/cutoff overlap vs serial");
             } else {
-                x |= vdsp::biquad::lowpass(cut, 48000, 0.707, 16);
+                vdsp::biquad::lowpass_(x, cut, 48000, 0.707, 16);
                 if (backend != Backend::Cpu) x.copy_to_host();
                 const double tol = backend != Backend::Cpu ? 1e-4 : (sizeof(T) == 8 ? 1e-12 : 1e-6);
                 check(relativeRms(expected, toVector(x)) < tol,
@@ -548,18 +546,22 @@ int testGpu() {
             for (std::size_t chunk : {std::size_t(1), std::size_t(64), std::size_t(1024)}) {
                 for (auto type : {Type::LowPass, Type::HighPass}) {
                     auto x = toBuffer(signal), cut = toBuffer(cutoff);
-                    checkInvalid([&] { (void)vdsp::biquad::filter(x, cut, sf, Q, chunk, type).eval(backend); },
+                    checkInvalid([&] { (void)vdsp::biquad::filter(x, cut, sf, Q, chunk, type, backend); },
                                  "GPU rejects implicit upload");
                     x.copy_to_device(backend);
+                    auto cpu = vdsp::biquad::filter(x, cut, sf, Q, chunk, type, Backend::Cpu);
+                    check(!cpu.has_device_allocation(), "CPU override returns host storage");
+                    checkInvalid([&] { vdsp::biquad::filter_(x, cut, sf, Q, chunk, type, Backend::Cpu); },
+                                 "CPU override rejects uploaded destinations");
                     const auto expected = reference(toDouble(signal), toDouble(cutoff), sf, Q, chunk, type);
-                    auto out = vdsp::biquad::filter(x, cut, sf, Q, chunk, type).eval(backend);
+                    auto out = vdsp::biquad::filter(x, cut, sf, Q, chunk, type, backend);
                     check(out.size() == static_cast<std::size_t>(n) && out.device_dirty() &&
                               out.has_device_allocation(), "GPU direct output remains device-resident");
-                    checkInvalid([&] { (void)vdsp::biquad::filter(out, cut, sf, Q, chunk, type).eval(Backend::Cpu); },
+                    checkInvalid([&] { (void)vdsp::biquad::filter(out, cut, sf, Q, chunk, type, Backend::Cpu); },
                                  "CPU rejects stale host input");
-                    checkInvalid([&] { (void)vdsp::biquad::filter(x, out, sf, Q, chunk, type).eval(backend); },
+                    checkInvalid([&] { (void)vdsp::biquad::filter(x, out, sf, Q, chunk, type, backend); },
                                  "cutoff validation rejects stale host copy");
-                    auto twice = vdsp::biquad::filter(out, cut, sf, Q, chunk, type).eval(backend);
+                    auto twice = vdsp::biquad::filter(out, cut, sf, Q, chunk, type, backend);
                     check(twice.device_dirty(), "GPU chain stays device-resident");
                     out.copy_to_host();
                     twice.copy_to_host();
@@ -571,7 +573,7 @@ int testGpu() {
                     auto inplace = toBuffer(signal);
                     inplace.copy_to_device(backend);
                     auto *host = inplace.data();
-                    inplace |= vdsp::biquad::filter(cut, sf, Q, chunk, type);
+                    vdsp::biquad::filter_(inplace, cut, sf, Q, chunk, type);
                     check(inplace.data() == host && inplace.device_dirty(), "GPU in-place preserves storage");
                     inplace.copy_to_host();
                     check(relativeRms(expected, toVector(inplace)) < 1e-4, "GPU in-place vs serial");
@@ -579,7 +581,7 @@ int testGpu() {
             }
         }
         auto xd = Buffer<double>(8, 0.1), cd = Buffer<double>(8, 1000.0);
-        checkInvalid([&] { (void)vdsp::biquad::lowpass(xd, cd, sf, Q, 4).eval(backend); },
+        checkInvalid([&] { (void)vdsp::biquad::lowpass(xd, cd, sf, Q, 4, backend); },
                      "double GPU rejects implicit CPU fallback");
     }
     if (!tested) { std::printf("SKIP: no GPU backend built\n"); return 77; }
@@ -627,6 +629,14 @@ int main(int argc, char **argv) {
             testInvalidArguments<float>();
         });
         run("input aliases", [&] {
+            PackedBuffer<float> samples(Buffer<float>(17, 1.f), {0, 5});
+            PackedBuffer<float> controls(Buffer<float>(17, 1000.f), {0, 5});
+            PackedBuffer<float> bad(Buffer<float>(17, 1000.f), {0, 6});
+            auto y = vdsp::biquad::lowpass(samples, controls, 48000, 0.707, 4);
+            vdsp::biquad::lowpass_(samples, controls, 48000, 0.707, 4);
+            check(toVector(y.buffer()) == toVector(samples.buffer()), "packed cutoff alignment");
+            checkInvalid([&] { vdsp::biquad::highpass_(samples, bad, 48000, 0.707, 4); },
+                         "reject mismatched cutoff indices");
             testInputAliases<float>(Backend::Cpu);
             testInputAliases<double>(Backend::Cpu);
         });

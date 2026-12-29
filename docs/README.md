@@ -3,7 +3,7 @@
 This directory documents the public contracts and shared internal architecture
 of `vdsp`.
 
-## Shared Runtime, Buffers, and Expressions
+## Shared Runtime, Buffers, and Pipelines
 
 - [Runtime and backends](runtime.md) — `<vdsp/backend.hpp>`, host and GPU buffer
   residency, explicit transfers, single terminal synchronization, AOT
@@ -13,10 +13,8 @@ of `vdsp`.
   and `vdsp::PackedBuffer<T>`, copy-first vs zero-copy rvalue/inplace semantics,
   sequence-start `indices` conventions, `unpack(inplace)`, and allocation
   lifetime (`src/buffer/`).
-- [Expression-template pipelines](expr.md) — `<vdsp/expr.hpp>`, concrete
-  `Expr<T>` and `PackedExpr<T>` handles, pipe chaining (`|`, `|=`), 1D elementwise arithmetic, DAG
-  deduplication, affine linear-combination folding, and alias-safe evaluation
-  (`src/expr/`, `src/pointwise/`).
+- [Custom pipelines](pipelines.md) — build Halide functions in AOT or JIT mode
+  and run them on caller-owned buffers with `vdsp::invoke`.
 
 ## Operator Contracts
 
@@ -27,7 +25,7 @@ of `vdsp`.
 ## Architecture Decisions
 
 - [Operator namespaces](adr/0001-operator-namespaces.md)
-- [Expression-template pipeline graphs](adr/0002-expression-template-pipeline-graphs.md)
+- [Superseded expression-template pipeline graphs](adr/0002-expression-template-pipeline-graphs.md)
 - [Checked baseline-ISA promise verification](adr/0003-checked-sse2-promise-verification.md)
 
 ## Project Guides

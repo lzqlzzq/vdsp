@@ -41,7 +41,7 @@ block(SCOPE_FOR VARIABLES)
     add_subdirectory(3rdparty/Halide EXCLUDE_FROM_ALL)
 endblock()
 
-add_library(vdsp SHARED src/runtime/runtime.cpp)
+add_library(vdsp SHARED src/runtime/runtime.cpp src/runtime/invoke.cpp)
 add_library(vdsp::vdsp ALIAS vdsp)
 target_compile_features(vdsp PUBLIC cxx_std_20)
 target_include_directories(vdsp PUBLIC
@@ -72,11 +72,9 @@ if(NOT MSVC)
 endif()
 include(cmake/VdspOperators.cmake)
 add_subdirectory(src/buffer)
-add_subdirectory(src/pointwise)
 add_subdirectory(src/biquad)
 add_subdirectory(src/interp)
 add_subdirectory(src/fir)
-add_subdirectory(src/expr)
 
 if(BUILD_TESTING)
     find_package(Threads REQUIRED)
@@ -102,7 +100,7 @@ if(VDSP_COMPILATION STREQUAL "AOT")
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
     install(DIRECTORY include/vdsp DESTINATION include)
-    install(FILES 3rdparty/Halide/src/runtime/HalideRuntime.h DESTINATION include)
+    install(FILES 3rdparty/Halide/src/runtime/HalideBuffer.h 3rdparty/Halide/src/runtime/HalideRuntime.h DESTINATION include)
     install(FILES 3rdparty/Halide/LICENSE.txt
         DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/vdsp RENAME Halide-LICENSE.txt)
     install(EXPORT vdspTargets NAMESPACE vdsp:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/vdsp)
@@ -111,7 +109,8 @@ if(VDSP_COMPILATION STREQUAL "AOT")
         INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/vdsp)
     write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/vdspConfigVersion.cmake"
         VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
-    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/vdspConfig.cmake"
+    install(FILES cmake/VdspPipelines.cmake cmake/VdspFeatureProbe.cpp
+        "${CMAKE_CURRENT_BINARY_DIR}/vdspConfig.cmake"
         "${CMAKE_CURRENT_BINARY_DIR}/vdspConfigVersion.cmake"
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/vdsp)
 endif()

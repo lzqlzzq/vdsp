@@ -26,10 +26,10 @@ int main() {
     vdsp::PackedBuffer<float> xb(std::move(signals));
     vdsp::PackedBuffer<float> rb(std::move(ratios));
     if (xb.indices() != rb.indices()) return 1;
-    auto fixed = (xb | vdsp::interp::sinc(1.5, 63, vdsp::interp::Padding::ClampPad)).eval();
+    auto fixed = vdsp::interp::sinc(xb, 1.5, 63, vdsp::interp::Padding::ClampPad);
     if (fixed.num_sequences() != xb.num_sequences() || fixed.size() != 59400) return 1;
 
-    auto yb = (xb | vdsp::interp::sinc(rb, 64)).eval();
+    auto yb = vdsp::interp::sinc(xb, rb, 64);
     const auto unpacked = std::move(yb).unpack(true);
     if (unpacked.size() != 3) return 1;
     std::printf("interp varlen: packed_in=%zu outs=[%zu, %zu, %zu]\n", xb.size(),

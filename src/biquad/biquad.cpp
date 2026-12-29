@@ -1,17 +1,11 @@
-#include "op.hpp"
+#include "runtime/operator.hpp"
 #include "parameters.hpp"
 #include "buffer/buffer_storage.hpp"
 #include "runtime/runtime.hpp"
 #include "utils/divider.hpp"
 #include "utils/validation.hpp"
 #include "vdsp/biquad.hpp"
-#if VDSP_USE_JIT
-#include "pipeline.hpp"
-#include "runtime/jit.hpp"
-#include <utility>
-#else
 #include "biquad_kernels.hpp"
-#endif
 
 #include <algorithm>
 #include <cmath>
@@ -23,6 +17,15 @@
 #include <vector>
 
 namespace vdsp::detail {
+
+struct BiquadParams {
+    const BufferStorage *cutOff = nullptr;
+    double sf = 0.0;
+    double Q = 0.0;
+    std::size_t chunkSize = 0;
+    int type = 0;
+};
+
 
 namespace {
 using Halide::Runtime::Buffer;
@@ -143,102 +146,55 @@ Prepared prepare(int32_t samples, double sf, double Q, std::size_t chunkSize, Ty
     return p;
 }
 
-#if VDSP_USE_JIT
-template<typename T, typename AccT>
-Halide::Callable compile(bool varlen, bool gather, const Halide::Target &target) {
-    if (varlen) return compilePipeline<T, AccT, true, true>(target);
-    if (gather) return compilePipeline<T, AccT, false, true>(target);
-    return compilePipeline<T, AccT, false, false>(target);
-}
-#endif
-
 template<Sample T>
 void enqueue_biquad(Prepared &p, const Buffer<T> &x, Buffer<T> &cutOff, Buffer<T> &out,
-                    bool varlen, bool gather, Backend backend, ExecutionFrame &frame) {
-#if VDSP_USE_JIT
-    static runtime::JitCache<std::pair<bool, bool>> cache;
-    auto fn = cache.get("biquad", backend, std::pair{varlen, gather},
-                        [&](const Halide::Target &target) {
-                            if constexpr (std::is_same_v<T, double>)
-                                return compile<double, double>(varlen, gather, target);
-                            else
-                                return backend == Backend::Cpu ? compile<float, double>(varlen, gather, target)
-                                                               : compile<float, float>(varlen, gather, target);
-                        });
+                    bool varlen, bool gather, Backend backend, runtime::ExecutionScope &frame) {
     if (!varlen) {
+        auto fn = gather ? generated::biquad_gather<T>(backend) : generated::biquad_direct<T>(backend);
         frame.enqueue("biquad", out, fn, x, frame.metadata(cutOff), frame.metadata(p.start),
                       frame.metadata(p.len), frame.metadata(p.reset), p.sf, p.Q, p.chunkSize,
                       p.divider.magic, p.divider.shift, p.numChunks, static_cast<int32_t>(p.type));
         return;
     }
-#else
-    auto fn = varlen ? generated::biquad_varlen(backend, x.type())
-                     : (gather ? generated::biquad_gather(backend, x.type())
-                               : generated::biquad_direct(backend, x.type()));
-#endif
+    auto fn = generated::biquad_varlen<T>(backend);
     frame.enqueue("biquad", out, fn, x, frame.metadata(cutOff), frame.metadata(p.start),
-                  frame.metadata(p.len), frame.metadata(p.reset), frame.metadata(p.crossIndex),
-                  frame.metadata(p.pieceStart), frame.metadata(p.pieceLen), frame.metadata(p.crossChunk),
-                  frame.metadata(p.crossLastPiece), frame.metadata(p.crossPiece), p.sf, p.Q,
-                  p.chunkSize, p.divider.magic, p.divider.shift, p.numChunks, p.numCross,
-                  p.numPieces, static_cast<int32_t>(p.type));
+                  frame.metadata(p.len), frame.metadata(p.reset), p.sf, p.Q, p.chunkSize,
+                  p.divider.magic, p.divider.shift, p.numChunks, static_cast<int32_t>(p.type),
+                  frame.metadata(p.crossIndex), frame.metadata(p.pieceStart), frame.metadata(p.pieceLen),
+                  frame.metadata(p.crossChunk), frame.metadata(p.crossLastPiece), frame.metadata(p.crossPiece),
+                  p.numCross, p.numPieces);
 }
 
 template<Sample T>
 void execute_biquad(Backend backend, vdsp::Buffer<T> &out, const vdsp::Buffer<T> &in,
                     std::span<const std::size_t> indices, const BiquadParams &params,
-                    ExecutionFrame &frame) {
+                    runtime::ExecutionScope &frame) {
     const int32_t n = static_cast<int32_t>(in.size());
     auto p = prepare(n, params.sf, params.Q, params.chunkSize, static_cast<Type>(params.type),
                      indices);
     auto xHalide = in.storage()->template to_typed<T>();
     auto cutHalide = params.cutOff->template to_typed<T>();
 
-    if (out.storage() == nullptr) {
-        if (p.numCross == 0) {
-            Buffer<T> outHalide(p.chunkSize, p.numChunks);
-            enqueue_biquad(p, xHalide, cutHalide, outHalide, false, false, backend, frame);
-            // Flatten the descriptor without changing allocation ownership or dirty flags.
-            outHalide.raw_buffer()->dimensions = 1;
-            outHalide.raw_buffer()->dim[0].extent = p.samples;
-            if (backend == Backend::Cpu) {
-                outHalide.set_device_dirty(false);
-                outHalide.set_host_dirty(true);
-            } else {
-                outHalide.set_host_dirty(false);
-                outHalide.set_device_dirty(true);
-            }
-            out = BufferStorage::adopt_halide(std::move(outHalide));
-        } else {
-            Buffer<T> outHalide(p.samples);
-            enqueue_biquad(p, xHalide, cutHalide, outHalide, true, true, backend, frame);
-            if (backend == Backend::Cpu) {
-                outHalide.set_device_dirty(false);
-                outHalide.set_host_dirty(true);
-            } else {
-                outHalide.set_host_dirty(false);
-                outHalide.set_device_dirty(true);
-            }
-            out = BufferStorage::adopt_halide(std::move(outHalide));
-        }
-    } else {
-        auto outHalide = out.storage()->template to_typed<T>();
-        enqueue_biquad(p, xHalide, cutHalide, outHalide, p.numCross != 0, true, backend, frame);
-        if (backend == Backend::Cpu) {
-            outHalide.set_device_dirty(false);
-            outHalide.set_host_dirty(true);
-        } else {
-            outHalide.set_host_dirty(false);
-            outHalide.set_device_dirty(true);
-        }
-        out.storage()->update_from(outHalide);
+    const bool allocate = !out.storage();
+    const bool direct = allocate && !p.numCross;
+    auto result = !allocate ? out.storage()->template to_typed<T>()
+                            : direct ? Buffer<T>(p.chunkSize, p.numChunks) : Buffer<T>(p.samples);
+    enqueue_biquad(p, xHalide, cutHalide, result, p.numCross != 0, !direct, backend, frame);
+    frame.sync("biquad", result.raw_buffer());
+    if (direct) {
+        result.raw_buffer()->dimensions = 1;
+        result.raw_buffer()->dim[0].extent = p.samples;
     }
+    result.set_host_dirty(backend == Backend::Cpu);
+    result.set_device_dirty(backend != Backend::Cpu);
+    if (allocate) out = BufferStorage::adopt_halide(std::move(result));
+    else out.storage()->update_from(result);
 }
 
 }  // namespace
 
 template<Sample T>
-void BiquadOp::validate(Backend backend, std::int32_t total,
+void validate_biquad(Backend backend, std::int32_t total,
                         std::span<const std::size_t> indices, const BiquadParams &params) {
     if (!backend_enabled(backend) || (backend != Backend::Cpu && !std::is_same_v<T, float>)) {
         invalid("biquad", "GPU supports float only; select CPU for double");
@@ -266,72 +222,51 @@ void BiquadOp::validate(Backend backend, std::int32_t total,
     }
 }
 
-namespace {
 
 template<Sample T>
-class BiquadPrimitive final : public Primitive<T> {
-public:
-    BiquadPrimitive(ControlRef<T> cutOff, double sf, double Q, std::size_t chunkSize, Type type)
-        : cutOff_(std::move(cutOff)), sf_(sf), Q_(Q), chunkSize_(chunkSize), type_(type) {}
-
-    bool can_alias_io() const noexcept override { return true; }
-    bool prefers_own_allocation() const noexcept override { return true; }
-
-    bool aliases_control(const BufferStorage *dst) const noexcept override {
-        return buffers_alias(cutOff_.storage(), dst);
-    }
-
-    NodePlan plan(Backend backend, std::span<const ClockDomain> inputs) const override {
-        const auto &in = inputs.front();
-        if (const auto *idx = cutOff_.indices(); idx && !std::ranges::equal(*idx, in.indices)) {
-            invalid("biquad", "packed cutoff indices must match signal indices");
-        }
-        BiquadOp::validate<T>(backend, in.length, in.indices, params());
-        return preserve_domain(in);
-    }
-
-private:
-    const ControlRef<T> cutOff_;
-    const double sf_, Q_;
-    const std::size_t chunkSize_;
-    const Type type_;
-
-    BiquadParams params() const noexcept {
-        return {cutOff_.storage(), sf_, Q_, chunkSize_, static_cast<int>(type_)};
-    }
-
-    void eval_single(Backend backend, SignalBuffers<T> inputs, const NodePlan &,
-                     vdsp::Buffer<T> &out, ExecutionFrame &frame) const override {
-        execute_biquad(backend, out, *inputs[0], {}, params(), frame);
-    }
-
-    void eval_packed(Backend backend, SignalBuffers<T> inputs, std::span<const ClockDomain> domains,
-                     const NodePlan &, vdsp::Buffer<T> &out, ExecutionFrame &frame) const override {
-        execute_biquad(backend, out, *inputs[0], domains[0].indices, params(), frame);
-    }
-};
-
-}  // namespace
+vdsp::Buffer<T> filter_impl(const vdsp::Buffer<T> &x, std::span<const std::size_t> indices,
+                            const vdsp::Buffer<T> &cutOff, double sf, double Q, std::size_t chunkSize,
+                            Type type, std::optional<Backend> backend, vdsp::Buffer<T> *dst) {
+    const auto active = runtime::resolve("biquad", x, backend);
+    if (dst) runtime::require_destination("biquad", active, dst->storage());
+    BiquadParams params{cutOff.storage(), sf, Q, chunkSize, static_cast<int>(type)};
+    validate_biquad<T>(active, static_cast<int>(x.size()), indices, params);
+    auto out = BufferStorage::make_empty<T>();
+    runtime::ExecutionScope scope(active);
+    execute_biquad(active, dst ? *dst : out, x, indices, params, scope);
+    return out;
+}
 }  // namespace vdsp::detail
 
-namespace vdsp::biquad::detail {
-
-template<Sample T, bool Packed>
-BasicExpr<T, Packed> make_biquad_expr(BasicExpr<T, Packed> in, ControlRef<T> cutOff,
-                                     double sf, double Q, std::size_t chunkSize, Type type) {
-    return vdsp::detail::make_prim_node<T, Packed>(
-        vdsp::detail::BiquadPrimitive<T>(std::move(cutOff), sf, Q, chunkSize, type), in);
+namespace vdsp::biquad {
+template<Sample T>
+Buffer<T> filter(const Buffer<T> &x, const Buffer<T> &cutOff, double sf, double Q, std::size_t chunkSize, Type type, std::optional<Backend> backend) {
+    return vdsp::detail::filter_impl<T>(x, {}, cutOff, sf, Q, chunkSize, type, backend, nullptr);
 }
 
-#define VDSP_INSTANTIATE_BIQUAD(T, P)                                                        \
-    template BasicExpr<T, P> make_biquad_expr(BasicExpr<T, P>, ControlRef<T>, double, double, \
-                                              std::size_t, Type);
+template<Sample T>
+Buffer<T> &filter_(Buffer<T> &x, const Buffer<T> &cutOff, double sf, double Q, std::size_t chunkSize, Type type, std::optional<Backend> backend) {
+    vdsp::detail::filter_impl<T>(x, {}, cutOff, sf, Q, chunkSize, type, backend, &x);
+    return x;
+}
 
-VDSP_INSTANTIATE_BIQUAD(float, false)
-VDSP_INSTANTIATE_BIQUAD(float, true)
-VDSP_INSTANTIATE_BIQUAD(double, false)
-VDSP_INSTANTIATE_BIQUAD(double, true)
+template<Sample T>
+PackedBuffer<T> filter(const PackedBuffer<T> &x, const Buffer<T> &cutOff, double sf, double Q, std::size_t chunkSize, Type type, std::optional<Backend> backend) {
+    return PackedBuffer<T>(vdsp::detail::filter_impl<T>(x.buffer(), x.indices(), cutOff, sf, Q, chunkSize, type, backend, nullptr), x.indices());
+}
 
-#undef VDSP_INSTANTIATE_BIQUAD
+template<Sample T>
+PackedBuffer<T> &filter_(PackedBuffer<T> &x, const Buffer<T> &cutOff, double sf, double Q, std::size_t chunkSize, Type type, std::optional<Backend> backend) {
+    vdsp::detail::filter_impl<T>(x.buffer(), x.indices(), cutOff, sf, Q, chunkSize, type, backend, &x.buffer());
+    return x;
+}
 
-}  // namespace vdsp::biquad::detail
+template Buffer<float> filter(const Buffer<float> &, const Buffer<float> &, double, double, std::size_t, Type, std::optional<Backend>);
+template Buffer<double> filter(const Buffer<double> &, const Buffer<double> &, double, double, std::size_t, Type, std::optional<Backend>);
+template Buffer<float> &filter_(Buffer<float> &, const Buffer<float> &, double, double, std::size_t, Type, std::optional<Backend>);
+template Buffer<double> &filter_(Buffer<double> &, const Buffer<double> &, double, double, std::size_t, Type, std::optional<Backend>);
+template PackedBuffer<float> filter(const PackedBuffer<float> &, const Buffer<float> &, double, double, std::size_t, Type, std::optional<Backend>);
+template PackedBuffer<double> filter(const PackedBuffer<double> &, const Buffer<double> &, double, double, std::size_t, Type, std::optional<Backend>);
+template PackedBuffer<float> &filter_(PackedBuffer<float> &, const Buffer<float> &, double, double, std::size_t, Type, std::optional<Backend>);
+template PackedBuffer<double> &filter_(PackedBuffer<double> &, const Buffer<double> &, double, double, std::size_t, Type, std::optional<Backend>);
+}  // namespace vdsp::biquad

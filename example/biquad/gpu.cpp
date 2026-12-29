@@ -25,12 +25,12 @@ int main(int argc, char **argv) {
         auto x = example::toBuffer(signal), cut = example::toBuffer(cutoff);
         auto xd = example::toBuffer(example::toDouble(signal));
         auto cd = example::toBuffer(example::toDouble(cutoff));
-        const auto reference = vdsp::biquad::lowpass(xd, cd, example::kSf, example::kQ, 256).eval();
+        const auto reference = vdsp::biquad::lowpass(xd, cd, example::kSf, example::kQ, 256);
         x.copy_to_device(backend);
-        auto lp = vdsp::biquad::lowpass(cut, example::kSf, example::kQ, 256);
-        auto y = (x | lp).eval();
+        auto lp = [&](const auto &v) { return vdsp::biquad::lowpass(v, cut, example::kSf, example::kQ, 256); };
+        auto y = lp(x);
         std::printf("%s output device-dirty: %s\n", name, y.device_dirty() ? "yes" : "no");
-        auto twice = (x | lp | lp).eval();
+        auto twice = lp(y);
         y.copy_to_host();
         twice.copy_to_host();
         const double db = example::relRmsDb(example::toVectorD(y), example::toVectorD(reference));
@@ -38,11 +38,11 @@ int main(int argc, char **argv) {
 
         const std::vector<std::size_t> indices{0, 96000, 224001, 272640};
         vdsp::PackedBuffer<float> px(x, indices);
-        auto packed = (px | lp).eval();
+        auto packed = lp(px);
         packed.copy_to_host();
         vdsp::PackedBuffer<double> pxd(xd, indices);
         const auto packedRef =
-            (pxd | vdsp::biquad::lowpass(cd, example::kSf, example::kQ, 256)).eval();
+            vdsp::biquad::lowpass(pxd, cd, example::kSf, example::kQ, 256);
         const double packedDb =
             example::relRmsDb(example::toVectorD(packed.buffer()), example::toVectorD(packedRef.buffer()));
         std::printf("GPU varlen vs CPU double: %.1f dB relative RMS\n", packedDb);

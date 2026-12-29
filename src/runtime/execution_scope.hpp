@@ -9,9 +9,9 @@
 #include <optional>
 #include <utility>
 
-namespace vdsp::detail {
+namespace vdsp::runtime {
 
-class ExecutionFrame {
+class ExecutionScope {
 #if VDSP_USE_JIT
     using Context = runtime::JitContextSlot;
 #else
@@ -25,13 +25,13 @@ class ExecutionFrame {
     };
 
 public:
-    explicit ExecutionFrame(Backend backend) : backend_(backend) {
+    explicit ExecutionScope(Backend backend) : backend_(backend) {
         if (backend != Backend::Cpu) work_.emplace();
     }
 
-    ExecutionFrame(const ExecutionFrame &) = delete;
-    ExecutionFrame &operator=(const ExecutionFrame &) = delete;
-    ~ExecutionFrame() noexcept { drain(); }
+    ExecutionScope(const ExecutionScope &) = delete;
+    ExecutionScope &operator=(const ExecutionScope &) = delete;
+    ~ExecutionScope() noexcept { drain(); }
 
     Backend backend() const noexcept { return backend_; }
 
@@ -41,11 +41,6 @@ public:
     halide_buffer_t *metadata(Halide::Runtime::Buffer<T> &buf) {
         if (!work_) return buf.raw_buffer();
         return work_->retained.emplace_back(std::move(buf)).raw_buffer();
-    }
-
-    template<typename T>
-    void retain(const Halide::Runtime::Buffer<T> &buf) {
-        if (work_) work_->retained.emplace_back(buf);
     }
 
     template<typename T, typename Submit>
@@ -69,34 +64,19 @@ public:
     void enqueue(const char *op, Halide::Runtime::Buffer<T> &out, const Kernel &kernel,
                  const Halide::Runtime::Buffer<T> &input, Args &&...args) {
         if (!work_) {
-            runtime::enqueue(op, backend_, out, kernel, runtime::raw(input),
-                             std::forward<Args>(args)...);
-            return;
-        }
-        out.set_host_dirty(false);
-        submit(out, input, [&](Context &context) {
+            Context context;
             runtime::enqueue_with_context(context, op, backend_, out, kernel, runtime::raw(input),
                                           std::forward<Args>(args)...);
+            return;
+        }
+        auto &src = work_->retained.emplace_back(input);
+        auto &dst = work_->retained.emplace_back(out);
+        dst.set_host_dirty(false);
+        submit(dst, src, [&](Context &context) {
+            runtime::enqueue_with_context(context, op, backend_, dst, kernel, src.raw_buffer(),
+                                          std::forward<Args>(args)...);
         });
-    }
-
-    void copy(const char *op, Halide::Runtime::Buffer<void> &out,
-              const Halide::Runtime::Buffer<void> &input, halide_buffer_t src) {
-        retain(input);
-        submit(out, input, [&](Context &context) {
-#if VDSP_USE_JIT
-            auto *ctx = static_cast<Halide::JITUserContext *>(&context);
-            auto &error = context.error;
-#else
-            auto *ctx = &context;
-            auto &error = context;
-#endif
-            const auto *device = src.device_interface;
-            src.host = nullptr;
-            const int status = device->buffer_copy(ctx, &src, device, out.raw_buffer());
-            if (status) runtime::fail(op, backend_, "device copy",
-                                      std::to_string(status) + ": " + error.description());
-        });
+        out = dst;
     }
 
     void sync(const char *op, halide_buffer_t *finalOutput) {
@@ -132,4 +112,4 @@ private:
     std::optional<DeviceWork> work_;
 };
 
-}  // namespace vdsp::detail
+}  // namespace vdsp::runtime

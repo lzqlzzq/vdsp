@@ -1,4 +1,5 @@
 #include "vdsp/buffer.hpp"
+#include "vdsp/interp.hpp"
 #include "vdsp/backend.hpp"
 
 #include <cstdio>
@@ -26,8 +27,6 @@ static_assert(!HasThirdElement<PackedBuffer<float> &> &&
 static_assert(std::is_same_v<decltype(std::declval<const PackedBuffer<float>>().get<0>()), Buffer<float>>);
 static_assert(std::is_same_v<decltype(std::declval<const PackedBuffer<float>>().get<1>()),
                              std::vector<std::size_t>>);
-static_assert(!vdsp::ArithmeticScalar<const bool> && !vdsp::ArithmeticScalar<volatile bool>);
-static_assert(vdsp::ArithmeticScalar<const double>);
 
 struct alignas(256) Overaligned { float value; };
 static_assert(vdsp::BufferElement<float> && vdsp::BufferElement<double> &&
@@ -189,31 +188,6 @@ void testPackedRoundTrip() {
           "external contiguous views repack zero-copy");
 }
 
-template<vdsp::Sample T>
-void testScalars() {
-    Buffer<T> b(4, T(3));
-    PackedBuffer<T> p(b, {0, 2});
-    auto run = [&](auto value) {
-        for (auto *x : {&b, &p.buffer()}) check((*x)[0] == 3, "initial scalar value");
-        auto apply = [&](auto &dst) {
-            dst += value;
-            dst *= value;
-            dst -= value;
-            dst /= value;
-        };
-        apply(b);
-        apply(p);
-        for (std::size_t i = 0; i < 4; ++i) {
-            check(b[i] == 4 && p.buffer()[i] == 4, "buffer-only scalar operators");
-        }
-        b.fill(3);
-        p.buffer().fill(3);
-    };
-    run(2);
-    run(2.f);
-    run(2.0);
-}
-
 void testContracts() {
     PackedBuffer<float> batch(Buffer<float>(5, 1.f), {0, 3});
     auto &alias = batch;
@@ -231,7 +205,7 @@ void testContracts() {
     slices[0].set_host_dirty(false);
     slices[2].set_host_dirty(false);
     check(!parent.buffer().host_dirty(), "all host ranges cleared");
-    slices[1] += 1;
+    slices[1].fill(2);
     check(parent.buffer().host_dirty() && !slices[0].host_dirty(), "CPU output range");
     parent.buffer().fill(5);
     check(slices[0].host_dirty() && slices[2].host_dirty(), "parent write covers views");
@@ -282,12 +256,18 @@ int testGpu() {
     for (auto backend : {Backend::Metal, Backend::Cuda, Backend::OpenCL}) {
         if (!vdsp::backend_enabled(backend)) continue;
         tested = true;
+        auto write = [&](Buffer<float> &dst, float value) {
+            (void)dst.backend();
+            Buffer<float> source(dst.size(), value);
+            source.copy_to_device(backend);
+            vdsp::interp::sinc_into(dst, source, 1.0, 8);
+        };
         PackedBuffer<float> early(Buffer<float>(6, 3.f), {0, 2, 4});
         auto old = early.unpack(true);
         early.copy_to_device(backend);
         PackedBuffer<float> cpuRepack(old, true);
         check(!cpuRepack.buffer().has_device_allocation(), "CPU views retain residency on repack");
-        early += 1;
+        write(early.buffer(), 4);
         cpuRepack.copy_to_host();
         check(cpuRepack.buffer()[0] == 4, "view created before parent upload sees GPU writes");
         Buffer<float> x{1.f, 2.f, 3.f, 4.f, 5.f};
@@ -318,24 +298,24 @@ int testGpu() {
         auto copies = packed.unpack(false);
         check(copies[2].copy_to_host()[1] == 5, "GPU copy-unpack data");
 
-        views[0] += 1;
+        write(views[0], 2);
         check(packed.buffer().device_dirty() && !views[1].device_dirty(), "GPU slice marks parent");
         repacked.copy_to_host();
         check(packed.buffer()[0] == 2 && !views[0].device_dirty(), "repacked download");
-        packed += 2;
+        write(packed.buffer(), 4);
         views[0].copy_to_host();
         check(views[0][0] == 4 && packed.buffer().device_dirty(), "partial download");
         views[0].fill(9);
         expectInvalid([&] { packed.copy_to_host(); });
         expectInvalid([&] { repacked.copy_to_device(backend); });
-        expectInvalid([&] { packed += 1; });
+        expectInvalid([&] { write(packed.buffer(), 1); });
         views[0].copy_to_device(backend);
         packed.copy_to_host();
-        check(views[0][1] == 9 && views[1][0] == 5, "preserve disjoint edits");
+        check(views[0][1] == 9 && views[1][0] == 4, "preserve disjoint edits");
         views[1].fill(7);
-        expectInvalid([&] { repacked += 1; });
+        expectInvalid([&] { write(repacked.buffer(), 8); });
         repacked.copy_to_device(backend);
-        repacked += 1;
+        write(repacked.buffer(), 8);
         packed.copy_to_host();
         check(views[1][0] == 8, "parent sees repacked GPU writes");
 
@@ -392,8 +372,6 @@ int main(int argc, char **argv) {
         testPackedRoundTrip<std::uint32_t>();
         testPackedRoundTrip<std::int64_t>();
         testPackedRoundTrip<std::uint64_t>();
-        testScalars<float>();
-        testScalars<double>();
         testContracts();
         std::puts("buffer tests passed");
         return 0;

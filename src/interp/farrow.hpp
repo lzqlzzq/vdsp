@@ -17,9 +17,9 @@
 
 namespace vdsp::detail::interp {
 
-constexpr int kSubPhases = 16;
-constexpr int kFarrowOrder = 5;
-constexpr int kPolyTerms = kFarrowOrder + 1;
+using halide::interp::kSubPhases;
+using halide::interp::kFarrowOrder;
+using halide::interp::kPolyTerms;
 
 struct LobattoTransform {
     std::array<double, kPolyTerms> nodes{};

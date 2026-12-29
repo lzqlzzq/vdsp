@@ -14,7 +14,7 @@ namespace vdsp::fir {
 namespace {
 using std::numbers::pi;
 using Frequencies = std::pair<double, double>;
-enum class Response { Low, High, Pass, Stop };
+using detail::Response;
 
 // Use the binary64 range reduction and split log(2) from biquad.
 inline double fastLog(double x, int offset = 0) {

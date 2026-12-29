@@ -51,12 +51,12 @@ void exercise(Backend backend, int response, int taps, Window window, Boundary b
     const auto expected = reference::filter(x, a, b, response, taps, chunk, window, boundary, idx);
     if (backend != Backend::Cpu) x.copy_to_device(backend);
 
-    auto runCase = [&](auto stage) {
+    auto runCase = [&](auto allocate, auto update) {
         if (packed) {
             PackedBuffer<T> px(std::move(x), idx);
             auto *hostPtr = px.buffer().data();
-            auto py = (px | stage).eval(backend);
-            check(&(px |= stage) == &px);
+            auto py = allocate(px);
+            check(&update(px) == &px);
             check(hostPtr == px.buffer().data());
             if (backend != Backend::Cpu) {
                 check(py.buffer().device_dirty() && px.buffer().device_dirty());
@@ -69,8 +69,8 @@ void exercise(Backend backend, int response, int taps, Window window, Boundary b
             }
         } else {
             auto *hostPtr = x.data();
-            auto y = (x | stage).eval(backend);
-            check(&(x |= stage) == &x);
+            auto y = allocate(x);
+            check(&update(x) == &x);
             check(hostPtr == x.data());
             if (backend != Backend::Cpu) {
                 check(y.device_dirty() && x.device_dirty());
@@ -84,10 +84,14 @@ void exercise(Backend backend, int response, int taps, Window window, Boundary b
         }
     };
 
-    if (response == 0) runCase(lowpass(a, 48000, taps, chunk, window, boundary));
-    if (response == 1) runCase(highpass(a, 48000, taps, chunk, window, boundary));
-    if (response == 2) runCase(bandpass(a, b, 48000, taps, chunk, window, boundary));
-    if (response == 3) runCase(bandstop(a, b, 48000, taps, chunk, window, boundary));
+    if (response == 0) runCase([&](const auto &v) { return lowpass(v, a, 48000, taps, chunk, window, boundary, backend); },
+                [&](auto &v) -> auto & { return lowpass_(v, a, 48000, taps, chunk, window, boundary); });
+    if (response == 1) runCase([&](const auto &v) { return highpass(v, a, 48000, taps, chunk, window, boundary, backend); },
+                [&](auto &v) -> auto & { return highpass_(v, a, 48000, taps, chunk, window, boundary); });
+    if (response == 2) runCase([&](const auto &v) { return bandpass(v, a, b, 48000, taps, chunk, window, boundary, backend); },
+                [&](auto &v) -> auto & { return bandpass_(v, a, b, 48000, taps, chunk, window, boundary); });
+    if (response == 3) runCase([&](const auto &v) { return bandstop(v, a, b, 48000, taps, chunk, window, boundary, backend); },
+                [&](auto &v) -> auto & { return bandstop_(v, a, b, 48000, taps, chunk, window, boundary); });
 }
 template <class T>
 void matrix(Backend backend) {
@@ -119,7 +123,7 @@ void gpuWaves(Backend backend) {
     Buffer<float> cut(n);
     for (int i = 0; i < n; ++i) cut[i] = 2000.f + i;
     px.copy_to_device(backend);
-    auto y = lowpass(px, cut, 48000, 16384, 1, Window::Kaiser, Boundary::ClampPad).eval();
+    auto y = lowpass(px, cut, 48000, 16384, 1, Window::Kaiser, Boundary::ClampPad);
     y.copy_to_host();
     for (int i : {0, 511, 512, 1023, 1024, 2047, 2048}) near(y.buffer()[i], 1.0);
 }
@@ -131,48 +135,63 @@ void waves() {
         x[i] = std::sin(.31 * i);
         cut[i] = 2000 + i;
     }
-    auto y = lowpass(x, cut, 48000, 16384, 1, Window::Kaiser, Boundary::ZeroPad).eval();
+    auto y = lowpass(x, cut, 48000, 16384, 1, Window::Kaiser, Boundary::ZeroPad);
     PackedBuffer<double> px(x, {0, 128});
-    auto packed = lowpass(px, cut, 48000, 16384, 1, Window::Kaiser, Boundary::ZeroPad).eval();
+    auto packed = lowpass(px, cut, 48000, 16384, 1, Window::Kaiser, Boundary::ZeroPad);
     cut.fill(2256);
-    near(y[256], lowpass(x, cut, 48000, 16384, 257, Window::Kaiser, Boundary::ZeroPad).eval()[256]);
+    near(y[256], lowpass(x, cut, 48000, 16384, 257, Window::Kaiser, Boundary::ZeroPad)[256]);
     near(packed.buffer()[256],
-         lowpass(px, cut, 48000, 16384, 257, Window::Kaiser, Boundary::ZeroPad).eval().buffer()[256]);
+         lowpass(px, cut, 48000, 16384, 257, Window::Kaiser, Boundary::ZeroPad).buffer()[256]);
 }
 void validation() {
     Buffer<double> x(11, 2.0), a(11, 3.0), b(11, 5.0);
     for (int k : {0, 1, 2, 16385})
-        rejects([&] { (void)lowpass(x, a, 10, k, 4).eval(); });
-    rejects([&] { (void)highpass(x, a, 10, 4, 4).eval(); });
-    rejects([&] { (void)bandstop(x, a, b, 10, 4, 4).eval(); });
-    rejects([&] { (void)bandpass(x, a, a, 10, 4, 4).eval(); });
-    rejects([&] { (void)bandpass(x, b, a, 10, 4, 4).eval(); });
-    rejects([&] { (void)lowpass(x, a, 10, 5, 0).eval(); });
-    rejects([&] { (void)lowpass(x, a, 0, 5, 1).eval(); });
+        rejects([&] { (void)lowpass(x, a, 10, k, 4); });
+    rejects([&] { (void)highpass(x, a, 10, 4, 4); });
+    rejects([&] { (void)bandstop(x, a, b, 10, 4, 4); });
+    rejects([&] { (void)bandpass(x, a, a, 10, 4, 4); });
+    rejects([&] { (void)bandpass(x, b, a, 10, 4, 4); });
+    rejects([&] { (void)lowpass(x, a, 10, 5, 0); });
+    rejects([&] { (void)lowpass(x, a, 0, 5, 1); });
     for (int value : {5, 256, 257, -1, -256}) {
-        rejects([&] { (void)lowpass(x, a, 10, 5, 1, Window(value)).eval(); });
-        rejects([&] { (void)lowpass(x, a, 10, 5, 1, Window::Hann, Boundary(value)).eval(); });
+        rejects([&] { (void)lowpass(x, a, 10, 5, 1, Window(value)); });
+        rejects([&] { (void)lowpass(x, a, 10, 5, 1, Window::Hann, Boundary(value)); });
     }
     rejects([&] { (void)PackedBuffer<double>(x, {0, 0}); });
-    rejects([&] { (void)lowpass(x, Buffer<double>(1, 3.0), 10, 5, 1).eval(); });
-    rejects([&] { (void)lowpass(x, a, 10, 5, 1, Window::Hann, Boundary::Causal).eval(Backend::Cuda); });
+    rejects([&] { (void)lowpass(x, Buffer<double>(1, 3.0), 10, 5, 1); });
+    rejects([&] { (void)lowpass(x, a, 10, 5, 1, Window::Hann, Boundary::Causal, Backend::Cuda); });
     for (double v :
          {0., -1., std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
         a[10] = v;
-        rejects([&] { (void)lowpass(x, a, 10, 5, 2).eval(); });
+        rejects([&] { (void)lowpass(x, a, 10, 5, 2); });
     }
     a.fill(1);
     for (double lo : {1e-40, 1e8}) {
         a.fill(lo);
         b.fill(2 * lo);
-        auto result = bandpass(x, a, b, 10, 31, 4, Window::Hann, Boundary::ReflectPad).eval();
+        auto result = bandpass(x, a, b, 10, 31, 4, Window::Hann, Boundary::ReflectPad);
         auto expected =
             reference::filter(x, a, b, 2, 31, 4, Window::Hann, Boundary::ReflectPad, {0}, 10);
         for (int i = 0; i < 11; ++i)
             near(result[i], expected[i]);
     }
-    auto y = lowpass(x, x, 10, 9, 3).eval();
-    x |= lowpass(x, 10, 9, 3);
+    PackedBuffer<double> batch(x, {0, 4}), top(Buffer<double>(11, 4.), {0, 4});
+    PackedBuffer<double> bad(x, {0, 5});
+    rejects([&] { (void)bandpass(batch, bad, top, 10, 9, 3); });
+    rejects([&] { (void)bandstop_(batch, batch.buffer(), bad, 10, 9, 3); });
+    auto expected = bandpass(batch, batch.buffer(), top, 10, 9, 3);
+    auto *data = batch.buffer().data();
+    check(&bandpass_(batch, batch, top, 10, 9, 3) == &batch);
+    check(batch.buffer().data() == data);
+    for (int i = 0; i < 11; ++i) near(batch.buffer()[i], expected.buffer()[i]);
+    auto views = top.unpack(true);
+    for (auto &v : views) v.set_host_dirty(false);
+    auto single = lowpass(views[0], views[0], 10, 9, 3);
+    lowpass_(views[0], views[0], 10, 9, 3);
+    check(views[0].host_dirty() && !views[1].host_dirty());
+    for (int i = 0; i < 4; ++i) near(top.buffer()[i], single[i]);
+    auto y = lowpass(x, x, 10, 9, 3);
+    lowpass_(x, x, 10, 9, 3);
     for (int i = 0; i < 11; ++i)
         near(x[i], y[i]);
 }
@@ -183,7 +202,11 @@ int main(int argc, char **argv) {
         for (auto b : {Backend::Cuda, Backend::Metal, Backend::OpenCL})
             if (vdsp::backend_enabled(b)) {
                 Buffer<float> host(5, 1.0f);
-                rejects([&] { (void)lowpass(host, host, 10, 5, 2, Window::Hann, Boundary::Causal).eval(b); });
+                rejects([&] { (void)lowpass(host, host, 10, 5, 2, Window::Hann, Boundary::Causal, b); });
+                host.copy_to_device(b);
+                auto cpu = lowpass(host, host, 10, 5, 2, Window::Hann, Boundary::Causal, Backend::Cpu);
+                check(!cpu.has_device_allocation());
+                rejects([&] { lowpass_(host, host, 10, 5, 2, Window::Hann, Boundary::Causal, Backend::Cpu); });
                 matrix<float>(b);
                 gpuWaves(b);
                 ran = true;

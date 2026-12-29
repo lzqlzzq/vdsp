@@ -20,23 +20,23 @@ int main() {
 
     std::printf("CPU backend (double recursion)\n");
 
-    const auto ref = vdsp::biquad::lowpass(xDb, cutDb, example::kSf, example::kQ, chunk).eval();
+    const auto ref = vdsp::biquad::lowpass(xDb, cutDb, example::kSf, example::kQ, chunk);
     const auto refV = example::toVectorD(ref);
     const double tRef = example::timeBestMs(20, [&]() {
-        const auto out = vdsp::biquad::lowpass(xDb, cutDb, example::kSf, example::kQ, chunk).eval();
+        const auto out = vdsp::biquad::lowpass(xDb, cutDb, example::kSf, example::kQ, chunk);
         (void)out;
     });
 
     const double tF32 = example::timeBestMs(20, [&]() {
-        const auto out = vdsp::biquad::lowpass(xFb, cutFb, example::kSf, example::kQ, chunk).eval();
+        const auto out = vdsp::biquad::lowpass(xFb, cutFb, example::kSf, example::kQ, chunk);
         (void)out;
     });
-    const auto outF = vdsp::biquad::lowpass(xFb, cutFb, example::kSf, example::kQ, chunk).eval();
+    const auto outF = vdsp::biquad::lowpass(xFb, cutFb, example::kSf, example::kQ, chunk);
     const auto outFV = example::toVectorD(outF);
 
     auto inPlace = example::toBuffer(xF);
     const auto *origPtr = inPlace.data();
-    inPlace |= vdsp::biquad::lowpass(cutFb, example::kSf, example::kQ, chunk);
+    vdsp::biquad::lowpass_(inPlace, cutFb, example::kSf, example::kQ, chunk);
     if (inPlace.data() != origPtr) {
         std::printf("in-place failed\n");
         return 1;

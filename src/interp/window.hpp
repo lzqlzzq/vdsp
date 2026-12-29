@@ -1,4 +1,5 @@
 #pragma once
+#include "vdsp/halide/interp_params.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -7,10 +8,10 @@
 
 namespace vdsp::detail::interp {
 
-enum class Mode { Table, Farrow };
+using halide::interp::Mode;
 
 constexpr int kMinTaps = 2;
-constexpr int kMaxTaps = 16384;
+using halide::interp::kMaxTaps;
 using std::numbers::pi;
 
 inline double besselI0(double x) {

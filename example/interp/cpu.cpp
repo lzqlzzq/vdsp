@@ -14,13 +14,13 @@ int main() {
     }
 
     constexpr double ratio = 44100.0 / 48000.0;
-    const auto fixed = (x | vdsp::interp::sinc(ratio, 63, vdsp::interp::Padding::ReflectPad)).eval();
+    const auto fixed = vdsp::interp::sinc(x, ratio, 63, vdsp::interp::Padding::ReflectPad);
     if (vdsp::interp::calc_output_length(n, ratio) != 44100 || fixed.size() != 44100) return 1;
     std::printf("Fixed rate: %zu outputs at 44.1 kHz\n", fixed.size());
 
     const auto expectedLen = vdsp::interp::calc_output_length(ratios);
     const auto halfInput = vdsp::interp::calc_input_length(ratios, expectedLen / 2);
-    const auto y = (x | vdsp::interp::sinc(ratios, 64, vdsp::interp::Padding::ReflectPad)).eval();
+    const auto y = vdsp::interp::sinc(x, ratios, 64, vdsp::interp::Padding::ReflectPad);
     if (y.size() != expectedLen) {
         std::printf("unexpected output length\n");
         return 1;
