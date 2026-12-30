@@ -1,5 +1,6 @@
 add_subdirectory(buffer)
 add_subdirectory(biquad)
+add_subdirectory(iir)
 add_subdirectory(interp)
 add_subdirectory(runtime)
 add_subdirectory(fir)

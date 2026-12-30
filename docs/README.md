@@ -24,6 +24,7 @@ translation unit shared between AOT and JIT.
 
 - [Blockwise time-varying FIR filters](operators/fir.md) (`vdsp::fir`)
 - [Blockwise RBJ biquad filters](operators/biquad.md) (`vdsp::biquad`)
+- [Time-invariant IIR filters](operators/iir.md) (`vdsp::iir`)
 - [Kaiser-windowed sinc interpolation](operators/interp.md) (`vdsp::interp`)
 
 ## Architecture Decisions

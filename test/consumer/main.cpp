@@ -64,6 +64,16 @@ int main() {
 
     const std::vector<std::size_t> starts{0, 9};
     vdsp::PackedBuffer<double> px(x, starts);
+    constexpr double identity[]{1, 0, 0, 1, 0, 0};
+    auto restored = vdsp::iir::preemphasis(px, 0.5);
+    vdsp::iir::deemphasis_(restored, 0.5);
+    vdsp::iir::sosfilt_(restored, identity);
+    auto phase = vdsp::iir::filtfilt(restored, identity, vdsp::iir::Padding::None);
+    if (phase.indices() != starts ||
+        !(std::abs(vdsp::iir::dc_blocker(phase).buffer()[9] - x[9]) < 1e-12)) return 1;
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        if (!(std::abs(phase.buffer()[i] - x[i]) < 1e-12)) return 1;
+    }
     const auto batch = vdsp::interp::sinc(px, 1.0, 9);
     const auto fixed = vdsp::interp::sinc(px, 2.0, 8, vdsp::interp::Padding::ClampPad);
     if (rate.size() != 19 || batch.indices() != starts || batch.size() != 19 ||

@@ -1,0 +1,10 @@
+add_executable(iir_test test.cpp)
+target_include_directories(iir_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(iir_test PRIVATE vdsp::vdsp Threads::Threads)
+if(NOT MSVC)
+    target_compile_options(iir_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+
+add_test(NAME iir_test COMMAND iir_test)
+add_test(NAME iir_gpu_test COMMAND iir_test --gpu)
+set_tests_properties(iir_gpu_test PROPERTIES SKIP_RETURN_CODE 77)
