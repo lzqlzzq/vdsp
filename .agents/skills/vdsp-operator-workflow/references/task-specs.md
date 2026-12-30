@@ -33,7 +33,7 @@ Implement the approved baseline for `vdsp::<operator>` in `/path/to/workspace` w
 - Match the approved `include/vdsp/<operator>.hpp` declarations verbatim.
 
 ## Deliverables
-1. `include/vdsp/<operator>.hpp` and `src/<operator>/{CMakeLists.txt,pipeline.hpp,generator.cpp,<operator>.cpp,...}` sharing one Halide algorithm graph across AOT and JIT with its own `runtime::JitCache<Key>`.
+1. `include/vdsp/<operator>.hpp` and `src/ops/<operator>/{CMakeLists.txt,kernel.cpp,<operator>.cpp,...}` sharing one Halide algorithm graph across AOT and JIT through `src/core/runtime/operator.hpp` and `cmake/VdspPipelines.cmake`.
 2. Independent `double`-precision reference tests in `test/<operator>/` (sharing zero production table/grid code) covering parameter extremes, identity/DC invariants, `varlen` per-sequence equivalence, pre-allocation `INT32_MAX` overflow checks, multi-thread concurrency, residency/dirty flags, and `--gpu` skip code `77`.
 3. Runnable examples (`example/<operator>/`), benchmark target (`benchmark/<operator>/`), `test/consumer/main.cpp` integration, and `docs/operators/<operator>.md`.
 4. Verify `AOT-Debug`, `AOT-Release`, `JIT-Debug`, `JIT-Release`, and `-check_unsafe_promises` CTest (`0` failures), then freeze copies of `libvdsp.so*` and `<operator>_bench` with `sha256sum` under `build/<run>/baseline/`.
@@ -44,17 +44,17 @@ Placement: this machine (local), user-authorized workflow.
 
 ---
 
-## `T2a_rk`: DeepSeek-V4-Pro Experimental Performance Lab (`--worktree new-child`)
+## `T2a_rk`: OpenScale DeepSeek Experimental Performance Lab (`--worktree new-child`)
 
 ```markdown
 Run empirical Roofline diagnosis and Halide kernel/schedule experiments for `vdsp::<operator>` (Round <k>) inside this isolated child worktree.
 
 ## Context
 - Prior verification report and timings: `/path/to/main/workspace/build/<run>/report-r<k-1>.md` (or `t1-baseline-report.md` on Round 1).
-- Read `.agents/skills/vdsp-operator-workflow/references/halide-playbook.md` and `src/<operator>/pipeline.hpp`.
+- Read `.agents/skills/vdsp-operator-workflow/references/halide-playbook.md` and `src/ops/<operator>/kernel.cpp`.
 
 ## Experimental Objectives
-You are in an isolated disposable child Git worktree: you may freely edit `src/<operator>/`, compile the Generator, emit `.stmt` and `.o` files, disassemble hot loops, and run micro-benchmarks against `libsoxr` / the frozen baseline.
+You are in an isolated disposable child Git worktree: you may freely edit `src/ops/<operator>/`, compile the Generator, emit `.stmt` and `.o` files, disassemble hot loops, and run micro-benchmarks against `libsoxr` / the frozen baseline.
 
 1. Compute the single-core FMA and L1/L2 load-port Roofline lower bound for the primary benchmark shapes.
 2. Inspect lowered `.stmt` and disassembly to quantify bottlenecks: runtime integer divisions (`idiv`), single-accumulator FMA latency chains, duplicated inlined `Expr`s, unhoisted `varlen` inner-loop predicates, per-task heap allocations, or redundant kernel variants.
@@ -64,7 +64,7 @@ You are in an isolated disposable child Git worktree: you may freely edit `src/<
 Placement: this machine (local), isolated child worktree experiment.
 ```
 
-*(Note: When Orca is in Terminal tab mode and `--agent dsh` returns `not_installed`, dispatch `--agent codex` in the `new-child` worktree to invoke `python3 .agents/skills/vdsp-operator-workflow/scripts/run_dsh_lab.py --cwd "$PWD" --prompt-file <spec> --out-dir /path/to/main/workspace/build/<run>/dsh-r<k>`.)*
+*(Note: Launch native `--agent dsh --model '["openscale","deepseek/deepseek-v4.1-flash"]' --effort high`. When Orca is in Terminal tab mode and `--agent dsh` returns `not_installed`, dispatch `--agent codex` in the `new-child` worktree to invoke `python3 .agents/skills/vdsp-operator-workflow/scripts/run_dsh_lab.py --model '["openscale","deepseek/deepseek-v4.1-flash"]' --cwd "$PWD" --prompt-file <spec> --out-dir /path/to/main/workspace/build/<run>/dsh-r<k>`.)*
 
 ---
 
@@ -108,6 +108,23 @@ Independently verify `vdsp::<operator>` (Round <k>) against every `CONTRIBUTING.
 4. Write `build/<run>/report-r<k>.md` containing the required sections below and evaluate all 6 Exit Gates (`PASS` / `FAIL` per gate), attaching `--report-path` in `worker_done`.
 
 Placement: this machine (local), independent verification gate.
+```
+
+---
+
+## `T5`: Readability & Maintainability Scan (Post-`T4`, Pre-`Gate 2`)
+
+```markdown
+Perform a readability, architecture-hygiene, and maintainability scan for `vdsp::<operator>` after `T4` passes all 6 exit gates, without changing public contracts or regressing performance.
+
+## Review Checklist
+1. **Public headers (`include/vdsp/`)**: Keep declarations macro-free, concise, and concept-constrained (`Signal`, `CompatibleBuffer`). Keep `<vdsp/vdsp.hpp>` free of Halide headers. Verify consistent parameter ordering and concise doc comments.
+2. **Boilerplate encapsulation**: Move repeated `BufferStorage`, residency, scratch-pool, GPU-retention, wave-cropping, aliasing copy-back, or explicit-instantiation boilerplate into `src/core/runtime/operator.hpp` so `src/ops/<operator>/` contains only DSP planning and Halide algorithms.
+3. **File layout, naming, and comments**: Maintain the flat `src/ops/<operator>/{CMakeLists.txt,kernel.cpp,<operator>.cpp,...}` structure. Replace cryptic names or leftover experiment scaffolding with clear domain identifiers and concise ASD-STE100 English comments. Remove dead code and unused helpers.
+4. **Static cleanliness & docs**: Run `clang-tidy` (when available) and verify strict warnings, docs (`docs/operators/<operator>.md`, `docs/README.md`), runnable examples, and `test/consumer/` match the final code.
+5. **Report**: Write `build/<run>/t5-readability-report.md` listing findings, applied refactors (or explicitly stating `no source edits`), and whether `T4_final` independent re-verification is required, then report via `worker_done`.
+
+Placement: this machine (local), final readability gate.
 ```
 
 ---

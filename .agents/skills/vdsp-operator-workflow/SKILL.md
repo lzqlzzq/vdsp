@@ -26,7 +26,7 @@ skill).
 flowchart TD
     T0["T0: Contract & Boundary Probe\n(Read-only subagent / worker)"] --> G0{"Gate 0: User Approves\nPublic Header & Contract"}
     G0 --> T1["T1: Baseline Implementation & Independent Reference\n(codex / gpt-6.3-astra, worktree: current)"]
-    T1 --> T2A["T2a_rK: DeepSeek Experimental Lab\n(dsh / DeepSeek-V4-Pro, worktree: new-child)"]
+    T1 --> T2A["T2a_rK: OpenScale DeepSeek Experimental Lab\n(dsh / openscale, worktree: new-child)"]
     T1 --> T2B["T2b_rK: Cross-Target & ABI Static Audit\n(Verifier worker, read-only)"]
     T2A --> G1{"Gate 1 (Conditional):\nMaterial Trade-off Decision"}
     T2B --> G1
@@ -35,20 +35,26 @@ flowchart TD
     T4 --> LOOP{"All 6 Exit Gates Pass?"}
     LOOP -- "No (k < max_rounds)" --> T2A
     LOOP -- "No (k < max_rounds)" --> T2B
-    LOOP -- "Yes" --> G2{"Gate 2: User Reviews Report\n& Authorizes Commit/Push"}
+    LOOP -- "Yes" --> T5["T5: Readability & Maintainability Scan\n(Independent cleanup: headers, boilerplate, naming, clang-tidy)"]
+    T5 --> T5CHG{"Code Edited?"}
+    T5CHG -- "Yes" --> T4FIN["T4_final: Independent Post-Cleanup Verification\n(Fresh worker: CTest + audit + Consumer + Paired Bench)"]
+    T5CHG -- "No" --> G2{"Gate 2: User Reviews Report\n& Authorizes Commit/Push"}
+    T4FIN --> G2
 ```
 
-Enforce three invariants across every Run:
+Enforce four invariants across every Run:
 
 1. **Zero premature edits**: Do not modify repository source files before the
    user resolves `Gate 0` on the public header signature and mathematical
    contract.
-2. **Isolated experimentation**: Give `DeepSeek-V4-Pro` (`T2a`) its own
+2. **Isolated experimentation**: Give OpenScale DeepSeek (`T2a`) its own
    disposable `--worktree new-child` Git worktree so it can freely edit Halide
    pipelines, inspect `.stmt` and disassembly, and compile/time micro-benchmarks
    without touching the main workspace.
-3. **Author is never final verifier**: Always run `T4` in a fresh worker
-   dispatch separate from `T1` and `T3`.
+3. **Author is never final verifier**: Always run `T4` (and `T4_final` if `T5`
+   edits code) in a fresh worker dispatch separate from `T1`, `T3`, and `T5`.
+4. **Final readability gate**: Never open `Gate 2` without completing `T5`
+   (readability, boilerplate encapsulation, layout, and `clang-tidy` scan).
 
 ## Execution Procedure
 
@@ -98,20 +104,21 @@ round's `report-r<k-1>.md`, `.stmt`, and failing metrics into `T2`.
 Create and launch both tasks in parallel from one shell command (follow
 `ORCA skills get orchestration --reference references/parallel-start.md`):
 
-- **`T2a_rk` (DeepSeek-V4-Pro Experimental Lab, `--worktree new-child --name dsh-exp-rk`)**:
-  - Attempt native Orca ACP worker launch first:
+- **`T2a_rk` (OpenScale DeepSeek Experimental Lab, `--worktree new-child --name dsh-exp-rk`)**:
+  - Attempt native Orca ACP worker launch first using OpenScale:
     ```sh
     ORCA orchestration worker-start --environment local --task <T2a_id> \
       --worktree new-child --name dsh-exp-r<k> \
-      --agent dsh --model '["deepseek-account","deepseek-v4-pro"]' --effort high --json
+      --agent dsh --model '["openscale","deepseek/deepseek-v4.1-flash"]' --effort high --json
     ```
   - If Orca is in Terminal tab mode and returns `not_installed` for `dsh`,
     start `--agent codex` (or `--agent antigravity`) in `--worktree new-child --name dsh-exp-r<k>`
-    whose spec runs [scripts/run_dsh_lab.py](./scripts/run_dsh_lab.py) inside
-    that isolated child worktree. In that child worktree, `DeepSeek-V4-Pro` has
-    full permission to modify `pipeline.hpp`, compile generators, inspect
-    `.stmt` and disassembly, compute FMA/cache Roofline bounds, and benchmark
-    candidate schedules empirically.
+    whose spec runs [scripts/run_dsh_lab.py](./scripts/run_dsh_lab.py) (which
+    defaults to `'["openscale","deepseek/deepseek-v4.1-flash"]'`) inside that
+    isolated child worktree. In that child worktree, OpenScale DeepSeek has
+    full permission to modify `src/ops/<operator>/kernel.cpp`, compile
+    generators, inspect `.stmt` and disassembly, compute FMA/cache Roofline
+    bounds, and benchmark candidate schedules empirically.
 - **`T2b_rk` (Portability and ABI Static Auditor, `--worktree current`, read-only)**:
   - Runs [scripts/audit_operator.py](./scripts/audit_operator.py) to verify
     cross-target codegen (`x86-64` Linux/macOS, `arm-64` Linux/macOS, `CUDA sm_70`,
@@ -170,10 +177,39 @@ When `T2a_rk` settles, archive its report and winning diff under
    - **Gate C6 (Documentation & Evidence)**: Docs, examples, links, and
      `report-r<k>.md` satisfy every reporting field in
      [CONTRIBUTING.md](../../../CONTRIBUTING.md).
-4. **Loop or Exit**:
+4. **Loop or Advance to Stage 5**:
    - **Any gate fails (`k < 3`)**: Append Round `k + 1` tasks (`T2a_r(k+1)`,
      `T2b_r(k+1)`, `T3_r(k+1)`, `T4_r(k+1)`) depending on `T4_rk`, passing the
      exact failure diagnosis back into `T2`.
-   - **All 6 gates pass**: Present the concise verification summary and open
-     `Gate 2` (user review before `git commit` / `git push`). Never commit or
-     push without explicit user instruction.
+   - **All 6 gates pass**: Advance to **Stage 5 (`T5`: Readability &
+     Maintainability Scan)**.
+
+### Stage 5: Readability & Maintainability Scan (`T5`) and `Gate 2`
+
+1. Launch `T5` (`--deps '["<T4_rk_id>"]'`) using the `T5` template in
+   [references/task-specs.md](./references/task-specs.md) to audit and clean up
+   readability and maintainability across all touched files:
+   - Public headers in `include/vdsp/`: macro-free, pure C++20 declarations with
+     `Signal` / `CompatibleBuffer` concepts, zero Halide headers in
+     `<vdsp/vdsp.hpp>`, clear parameter order and concise doc comments.
+   - Runtime boilerplate encapsulation: hoist repeated residency checks,
+     scratch-pool handling, GPU descriptor retention, wave cropping, aliasing
+     copy-back, or explicit instantiations into
+     `src/core/runtime/operator.hpp` so `src/ops/<operator>/` focuses purely on
+     DSP planning and Halide algorithms.
+   - Layout, naming, and comments: keep `src/ops/<operator>/{CMakeLists.txt,kernel.cpp,<op>.cpp,...}`
+     flat and idiomatic, use explicit domain names, keep comments concise in
+     ASD-STE100 English, remove dead code/unused helpers/temporary scaffolding,
+     and ensure `clang-tidy` and strict compiler warnings are clean.
+   - Documentation and examples: verify `docs/operators/<operator>.md`,
+     `docs/README.md`, `example/<operator>/`, and `test/consumer/` match the
+     final code verbatim.
+2. **Conditional Post-Cleanup Verification (`T4_final`)**:
+   - If `T5` makes zero source modifications (`git diff` unchanged), proceed
+     directly to `Gate 2`.
+   - If `T5` edits any source, header, CMake, or test file, launch a fresh
+     independent verifier (`T4_final`, `Author != Verifier`) to confirm zero
+     correctness, ABI, codegen, or benchmark regressions before opening `Gate 2`.
+3. **Gate 2**: Present the concise verification + readability summary and open
+   `Gate 2` (user review before `git commit` / `git push`). Never commit or
+   push without explicit user instruction.

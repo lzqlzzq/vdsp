@@ -9,7 +9,7 @@ Also consult:
 
 - [README.md](README.md) — build presets, CMake options, usage, and installation
 - [docs/README.md](docs/README.md) — shared [runtime](docs/runtime.md),
-  [buffer](docs/buffer.md), and [expression](docs/expr.md) contracts plus
+  [buffer](docs/buffer.md), and [custom pipelines](docs/pipelines.md) contracts plus
   per-operator specifications under [docs/operators/](docs/operators/)
 - [.agents/skills/vdsp-operator-workflow/SKILL.md](.agents/skills/vdsp-operator-workflow/SKILL.md)
   — multi-agent operator design, Roofline optimization, and verification workflow
@@ -21,7 +21,7 @@ whenever designing, implementing, migrating, optimizing, or benchmarking a
 `vdsp` operator. Enforce strict role separation across multi-agent runs:
 
 - **Isolate empirical experiments.** Run exploratory Halide schedule, IR
-  (`.stmt`), disassembly, and Roofline labs (including `DeepSeek-V4-Pro` ACP
+  (`.stmt`), disassembly, and Roofline labs (including OpenScale DeepSeek ACP
   runs) inside disposable child Git worktrees (`--worktree new-child`). Never
   run exploratory edits in the primary integration worktree, and never push
   disposable experiment branches to `origin`.
@@ -30,6 +30,12 @@ whenever designing, implementing, migrating, optimizing, or benchmarking a
   relocated `/tmp` install + `test/consumer`, multi-target ISA fallback parity,
   and interleaved `A-B-B-A` paired Release benchmarks) in a fresh verifier
   context independent of the authoring and integration tasks.
+- **Run a final readability and maintainability scan (`T5`).** After all
+  correctness, codegen, package, and performance exit gates pass, run a
+  dedicated readability scan covering public header simplicity, runtime
+  boilerplate encapsulation (`src/core/runtime/operator.hpp`), domain naming,
+  ASD-STE100 comments, dead code removal, and `clang-tidy` cleanliness. If `T5`
+  modifies code, re-run independent verification (`T4`) before `Gate 2`.
 
 ## Decision Gates and Authorization
 
