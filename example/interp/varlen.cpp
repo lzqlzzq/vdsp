@@ -29,6 +29,12 @@ int main() {
     auto fixed = vdsp::interp::sinc(xb, 1.5, 63, vdsp::interp::Padding::ClampPad);
     if (fixed.num_sequences() != xb.num_sequences() || fixed.size() != 59400) return 1;
 
+    const auto [count, starts] = vdsp::interp::calc_upsample_output_length(xb.size(), 2, xb.indices());
+    vdsp::PackedBuffer<float> high(vdsp::Buffer<float>(count), starts);
+    vdsp::interp::upsample_into(high, xb, 2);
+    const auto originalRate = vdsp::interp::decimate(high, 2);
+    if (originalRate.size() != xb.size() || originalRate.indices() != xb.indices()) return 1;
+
     auto yb = vdsp::interp::sinc(xb, rb, 64);
     const auto unpacked = std::move(yb).unpack(true);
     if (unpacked.size() != 3) return 1;

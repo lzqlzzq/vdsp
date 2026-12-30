@@ -27,5 +27,15 @@ int main() {
     }
     std::printf("interp CPU: in=%zu out=%zu taps=64 input_for_half=%zu\n", n, expectedLen,
                 halfInput);
+    const auto ramp = vdsp::interp::linear(x, ratio);
+    vdsp::Buffer<float> curve(expectedLen);
+    vdsp::interp::cubic_into(curve, x, ratios, vdsp::interp::Padding::ClampPad);
+    if (ramp.size() != fixed.size() || curve.size() != y.size()) return 1;
+
+    const auto low = vdsp::interp::decimate(x, 3);
+    const auto restored = vdsp::interp::upsample(low, 3);
+    if (low.size() != vdsp::interp::calc_decimate_output_length(n, 3) || restored.size() != n)
+        return 1;
+    std::printf("Integer conversion %zu -> %zu -> %zu samples\n", n, low.size(), restored.size());
     return 0;
 }

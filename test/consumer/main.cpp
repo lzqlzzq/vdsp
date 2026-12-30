@@ -29,6 +29,11 @@ bool packed_consumer() {
 int main() {
     vdsp::Buffer<float> signal(9, 1.0f), cutoff(9, 2.0f);
     if (vdsp::interp::sinc(vdsp::interp::sinc(signal, 2.0, 16), 0.5, 16).size() != signal.size()) return 1;
+    const auto high = vdsp::interp::upsample(signal, 3);
+    if (high.size() != vdsp::interp::calc_upsample_output_length(signal.size(), 3)) return 1;
+    vdsp::Buffer<float> low(vdsp::interp::calc_decimate_output_length(high.size(), 3));
+    if (&vdsp::interp::decimate_into(low, high, 3) != &low || low.size() != signal.size()) return 1;
+    if (vdsp::interp::linear(signal, 1.5).size() != 14) return 1;
     auto filtered = vdsp::fir::lowpass(signal, cutoff, 10, 9, 3);
     if (filtered.size() != 9 || !std::isfinite(filtered[4])) return 1;
 
@@ -85,6 +90,8 @@ int main() {
     vdsp::Buffer<double> vrRatios(19, 2.0);
     if (vdsp::interp::calc_output_length(vrRatios) != 38 ||
         vdsp::interp::calc_input_length(vrRatios, 20) != 10) return 1;
+    auto curve = vdsp::interp::cubic(px, vrRatios);
+    if (curve.indices() != fixed.indices() || curve.size() != fixed.size()) return 1;
     const auto vrSingle =
         vdsp::interp::sinc(x, vrRatios, 8, vdsp::interp::Padding::ReflectPad);
     if (vrSingle.size() != 38) return 1;

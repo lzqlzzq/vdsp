@@ -7,27 +7,38 @@
 #include <mutex>
 #include <numbers>
 #include <numeric>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace vdsp::detail::interp {
 
-enum class Mode { Table, Farrow };
+enum class Mode { Table, Farrow, Polynomial, Grid, Decimate, Upsample };
+inline constexpr int kMinTaps = 2;
 inline constexpr int kMaxTaps = 16384;
+inline constexpr int kMaxFactor = 4096;
+inline constexpr int kMaxTableValues = 4'000'000;
 inline constexpr int kSubPhases = 16;
 inline constexpr int kFarrowOrder = 5;
 inline constexpr int kPolyTerms = kFarrowOrder + 1;
+inline constexpr int kCacheEntries = 8;
+inline constexpr int kFirChains = 4;
+// Round the packed input width to a multiple of the largest upsampling vector.
+inline constexpr int kUpsampleVectorBytes = 64;
 
-constexpr int kMinTaps = 2;
 using std::numbers::pi;
+
+inline constexpr int kMaxBesselTerms = 400;
+inline constexpr double kBesselRelativeTolerance = 1e-17;
 
 inline double bessel_i0(double x) {
     const double y = x * x / 4.0;
     double term = 1.0, sum = 1.0;
-    for (int k = 1; k < 400; ++k) {
+    for (int k = 1; k < kMaxBesselTerms; ++k) {
         term *= y / (k * k);
         sum += term;
-        if (term <= sum * 1e-17) {
+        if (term <= sum * kBesselRelativeTolerance) {
             break;
         }
     }
@@ -48,9 +59,6 @@ inline std::vector<double> kaiser_window(int taps) {
 inline double sinc(double u) {
     return u == 0.0 ? 1.0 : std::sin(pi * u) / (pi * u);
 }
-
-constexpr int kMaxFactor = 4096;
-constexpr int kMaxTableValues = 4'000'000;
 
 // Build a (taps x phases) polyphase Kaiser-sinc table for rational rate num/den (phases = num).
 // Row 0 is a unit impulse at the filter center; rows 1..phases-1 normalize DC gain to 1.
@@ -76,19 +84,70 @@ template<typename T> Halide::Runtime::Buffer<T> build_polyphase_table(int taps, 
     return table;
 }
 
-template<typename T> Halide::Runtime::Buffer<T> cached_polyphase_table(int taps, int phases) {
-    using Key = std::pair<int, int>;
+// The Kaiser argument follows the fractional sample position for integer rate conversion.
+// The common I0(beta) denominator cancels in the DC normalization.
+inline double continuous_weight(double u, int taps) {
+    const double beta = std::clamp(0.15 * taps - 0.5, 3.0, 14.5);
+    const double r = u / ((taps + 1) / 2);
+    return bessel_i0(beta * std::sqrt(std::max(0.0, 1.0 - r * r))) * sinc(u);
+}
+
+template<typename T> Halide::Runtime::Buffer<T> build_upsample_table(int taps, int factor) {
+    Halide::Runtime::Buffer<T> table(taps, factor);
+    const int left = (taps - 1) / 2;
+    for (int t = 0; t < taps; ++t) table(t, 0) = T(t == left);
+    std::vector<double> row(taps);
+    for (int r = 1; r < factor; ++r) {
+        double sum = 0;
+        for (int t = 0; t < taps; ++t) {
+            row[t] = continuous_weight(t - left - double(r) / factor, taps);
+            sum += row[t];
+        }
+        for (int t = 0; t < taps; ++t) table(t, r) = static_cast<T>(row[t] / sum);
+    }
+    table.set_host_dirty();
+    return table;
+}
+
+// Store only the center and positive offsets of the symmetric FIR.
+template<typename T> Halide::Runtime::Buffer<T> build_decimator(int taps, int factor) {
+    const int half = taps * factor / 2 - (taps % 2 == 0);
+    // Complete four 8-lane chains for float. Keep the original double reduction.
+    constexpr int group = kFirChains * 8;
+    const int padded = std::is_same_v<T, float> ? (half + group - 1) / group * group : half;
+    Halide::Runtime::Buffer<T> h(padded + 1);
+    std::vector<double> row(half + 1);
+    double sum = 0;
+    for (int k = 0; k <= half; ++k) {
+        row[k] = continuous_weight(double(k) / factor, taps);
+        sum += k == 0 ? row[k] : 2 * row[k];
+    }
+    for (int k = 0; k <= half; ++k) h(k) = static_cast<T>(row[k] / sum);
+    for (int k = half + 1; k <= padded; ++k) h(k) = T(0);
+    h.set_host_dirty();
+    return h;
+}
+
+enum class Filter { Sinc, Upsample, Decimate };
+
+template<typename T> Halide::Runtime::Buffer<T> cached_filter(Filter filter, int taps, int factor) {
+    using Key = std::tuple<Filter, int, int>;
     static std::mutex mutex;
     static std::list<std::pair<Key, Halide::Runtime::Buffer<T>>> lru;
     std::lock_guard lock(mutex);
-    const Key key{taps, phases};
+    const Key key{filter, taps, factor};
     const auto it =
         std::find_if(lru.begin(), lru.end(), [&](const auto &entry) { return entry.first == key; });
     if (it != lru.end()) {
         lru.splice(lru.begin(), lru, it);
     } else {
-        lru.emplace_front(key, build_polyphase_table<T>(taps, phases));
-        if (lru.size() > 8) lru.pop_back();
+        const auto build = [&] {
+            if (filter == Filter::Decimate) return build_decimator<T>(taps, factor);
+            if (filter == Filter::Upsample) return build_upsample_table<T>(taps, factor);
+            return build_polyphase_table<T>(taps, factor);
+        };
+        lru.emplace_front(key, build());
+        if (lru.size() > kCacheEntries) lru.pop_back();
     }
     return lru.front().second;
 }
@@ -189,7 +248,7 @@ template<typename T> FarrowWeights<T> cached_farrow_weights(int taps) {
         lru.splice(lru.begin(), lru, it);
     } else {
         lru.emplace_front(taps, build_farrow_weights<T>(taps));
-        if (lru.size() > 8) lru.pop_back();
+        if (lru.size() > kCacheEntries) lru.pop_back();
     }
     return lru.front().second;
 }
