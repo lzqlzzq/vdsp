@@ -33,7 +33,7 @@ Scan build_scan(const Target &target, bool first, Type acc, Type result, ImagePa
     const bool strict = !gpu && !target.has_feature(Target::FMA);
     auto fp = [&](Expr e) { return strict ? strict_float(e) : e; };
 
-    // Keep the widening cast outside strict_float on checked SSE2 (ADR 0003).
+    // Keep the widening cast outside strict_float on checked SSE2.
     Func rerunSample("rerunSample");
     rerunSample(n) = cast(acc, x(n));
     auto step = [&](Expr chunk, Expr pos, Expr d1, Expr d2, bool bulk) {

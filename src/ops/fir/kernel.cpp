@@ -39,7 +39,7 @@ Func build_fir_pipeline(bool packed, const Target &target, Type type, ImageParam
     auto product = [&](Expr t) {
         return coef(t) * (sample(pos + delay - t) + sample(pos + delay - (taps - 1) + t));
     };
-    // Halide can hoist scalar loads above a one-trip SSE2 tail guard (ADR 0003).
+    // Halide can hoist scalar loads above a one-trip SSE2 tail guard.
     auto safe_sample = [&](Expr i) { return x(clamp(i, 0, total - 1)); };
     auto safe_coef = [&](Expr i) { return h(clamp(i, 0, h.dim(0).extent() - 1), row); };
     auto safe_product = [&](Expr t) {

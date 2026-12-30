@@ -83,7 +83,17 @@ code-generation, portability, and Roofline gate on the first attempt.
   single and `varlen` kernels.
 - Use `unsafe_promise_clamped(idx, 0, extent - 1)` inside provably in-bounds
   interior loops to prevent per-lane `clamp` instructions, and **always** verify
-  with a `-check_unsafe_promises` CTest run.
+  CPU targets (`AVX2+FMA` and two-lane `SSE2` / `NEON`) with
+  `-check_unsafe_promises` (CPU only; upstream Halide GPU backends do not
+  implement `halide_error_requirement_failed` with `-user_context`):
+  - On two-lane CPU targets (`lanes == 2`), guard single-element residuals with
+    `select` and `clamp(...)` instead of `RDom(0, extent % lanes)` with
+    `unsafe_promise_clamped` so Halide does not fold the one-trip loop and hoist
+    unchecked loads above the odd-count guard.
+  - When widening `float32` inputs to `float64` in a `strict_float` recurrence,
+    define an inlined `Func` (`rerunSample(n) = cast<AccT>(x(n))`) ahead of
+    `strict_float` so two-lane parallel closure lowering does not drop the
+    checked index binding.
 
 ## 6. Host Memory, Caches, and Residency
 
