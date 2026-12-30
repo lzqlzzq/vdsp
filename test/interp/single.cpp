@@ -1,5 +1,6 @@
 // Compare both kernels with direct double-precision Kaiser-sinc evaluation.
 #include "vdsp/interp.hpp"
+#include "../fixtures.hpp"
 #include "core/utils/divider.hpp"
 #include "ops/interp/weights.hpp"
 
@@ -121,8 +122,7 @@ std::vector<double> reference(const std::vector<double> &x, const std::vector<T>
         const double target = o;
         while (i + 1 < n && phi[i + 1] <= target) ++i;
         const double phase = (target - phi[i]) / ratiosT[i];
-        const double phaseQuant = static_cast<T>(std::clamp(phase, 0.0, std::nextafter(1.0, 0.0)));
-        y[o] = directSample(x, window, i, phaseQuant, pad);
+        y[o] = directSample(x, window, i, phase, pad);
     }
     return y;
 }
@@ -295,7 +295,7 @@ void testFixed(double tolerance) {
             check(y.data() != x.data() && !y.device_dirty(), "fixed output owns host storage");
             const auto err = relativeRms(toDouble(y), ref);
             auto &worst = rate.p && rate.p * taps <= 4000000 ? tableWorst : farrowWorst;
-            worst = std::max(worst, err);
+            worst = std::isfinite(err) ? std::max(worst, err) : err;
             check(err < tolerance, "fixed output matches direct reference");
             if (!(err < tolerance))
                 std::printf("  ratio=%.17g n=%d taps=%d pad=%d err=%.3e\n", rate.ratio, n, taps,
@@ -326,20 +326,23 @@ void testFixed(double tolerance) {
     for (int taps : {64, 16384}) {
         const auto y = vdsp::interp::sinc(x, 257.0 / 256, taps);
         for (int i = 0; i < 3; ++i)
-            check(std::memcmp(&x[i * 256], &y[i * 257], sizeof(T)) == 0,
+            check(y.size() > std::size_t(i * 257) &&
+                      std::memcmp(&x[i * 256], &y[i * 257], sizeof(T)) == 0,
                   "phase zero preserves signed zero and NaN bits on both paths");
     }
     const auto y = vdsp::interp::sinc(x, 1.0, 63);
-    check(std::memcmp(x.data(), y.data(), sizeof(T) * x.size()) == 0, "fixed identity");
+    check(y.size() == x.size() && std::memcmp(x.data(), y.data(), sizeof(T) * x.size()) == 0,
+          "fixed identity");
     auto binary = bufferOf<T>(makeSignal(4097, 39));
     binary[4096] = -T(0);
     const auto hit = vdsp::interp::sinc(binary, 4097.0 / 4096, 40);
-    check(std::memcmp(&binary[4096], &hit[4097], sizeof(T)) == 0,
+    check(hit.size() > 4097 && std::memcmp(&binary[4096], &hit[4097], sizeof(T)) == 0,
           "noncompact binary ratio preserves exact nonzero clock hits");
     x.fill(T(0.37));
     for (auto pad : {Padding::ClampPad, Padding::ReflectPad, Padding::CircularPad}) {
         for (auto rate : {0.75, std::sqrt(2.0)}) {
             const auto dc = vdsp::interp::sinc(x, rate, 64, pad);
+            check(dc.size() == vdsp::interp::calc_output_length(x.size(), rate), "fixed DC length");
             for (std::size_t i = 0; i < dc.size(); ++i)
                 check(std::abs(dc[i] - x[0]) < tolerance, "fixed DC preserved");
         }
@@ -367,7 +370,7 @@ void testAgainstReference(double tolerance) {
                 check(vdsp::interp::calc_output_length(rb) == expected.size(),
                       "output_length helper matches output extent");
                 const double err = relativeRms(toDouble(y), expected);
-                worst = std::max(worst, err);
+                worst = std::isfinite(err) ? std::max(worst, err) : err;
                 check(err < tolerance, "variable rate matches direct reference");
                 if (!(err < tolerance)) {
                     std::printf("  FAIL detail: taps=%d mode=%d pad=%d err=%.3e tol=%.1e\n", taps, mode,
@@ -382,7 +385,7 @@ void testAgainstReference(double tolerance) {
         check(y1.size() == 4, "L=1 r=3.2 produces ceil(3.2)=4 samples");
         const auto exp1 = reference<T>({static_cast<double>(x1[0])}, {r1[0]}, 16384, pad);
         const double err = relativeRms(toDouble(y1), exp1);
-        worst = std::max(worst, err);
+        worst = std::isfinite(err) ? std::max(worst, err) : err;
         check(err < tolerance, "L=1 matches reference");
     }
     std::printf("CPU %s max relative RMS %.3e (limit %.1e)\n",
@@ -434,11 +437,11 @@ void testIdentityAndDc(double dcTol) {
     const auto rSweep = bufferOf<T>(makeRatios<T>(97, 0));
     for (auto pad : {Padding::ClampPad, Padding::ReflectPad, Padding::CircularPad}) {
         const auto y = vdsp::interp::sinc(dc, rSweep, 64, pad);
-        double worst = 0.0;
-        for (std::size_t o = 0; o < y.size(); ++o) {
-            worst = std::max(worst, std::abs(static_cast<double>(y[o]) - static_cast<double>(dc[0])));
+        check(y.size() == vdsp::interp::calc_output_length(rSweep), "DC output length");
+        for (const auto value : y) {
+            check(std::abs(static_cast<double>(value) - dc[0]) < dcTol,
+                  "Clamp/Reflect/Circular preserve constant DC everywhere");
         }
-        check(worst < dcTol, "Clamp/Reflect/Circular preserve constant DC everywhere");
     }
 }
 
@@ -581,11 +584,60 @@ void testErrors() {
     }
 }
 
+template<typename T>
+void testNumerical(Backend backend, double tolerance) {
+    const auto pad = Padding::ReflectPad;
+    auto x = numerical::input<T>(numerical::samples);
+    auto ratios = numerical::input<T>(numerical::ratios);
+    if (backend != Backend::Cpu) {
+        Buffer<double> wide(3, 1.);
+        wide.copy_to_device(backend);
+        expectInvalid("GPU rejects resident double", [&] {
+            (void)vdsp::interp::sinc(wide, 1.25, 16, pad, backend);
+        });
+        x.copy_to_device(backend);
+        auto stale = vdsp::interp::sinc(ratios.copy_to_device(backend), 1., 16);
+        expectInvalid("GPU rejects stale host ratios", [&] {
+            (void)vdsp::interp::sinc(x, stale, 16, pad, backend);
+        });
+        expectInvalid("CPU rejects stale host signal", [&] {
+            (void)vdsp::interp::sinc(stale, 1., 16, pad, Backend::Cpu);
+        });
+    }
+    auto verify = [&](Buffer<T> &result, const auto &expected) {
+        if (backend != Backend::Cpu) {
+            check(result.device_dirty(), "GPU result stays on device");
+            result.copy_to_host();
+        }
+        check(relativeRms(toDouble(result), {expected.begin(), expected.end()}) < tolerance,
+              "sinc vs NumPy");
+    };
+    Buffer<T> dst(numerical::sinc_table.size(), T(0));
+    if (backend != Backend::Cpu) dst.copy_to_device(backend);
+    check(&vdsp::interp::sinc_into(dst, x, 1.25, 31, pad) == &dst, "fixed destination");
+    verify(dst, numerical::sinc_table);
+    auto farrow = vdsp::interp::sinc(x, std::sqrt(2.), 32, pad);
+    verify(farrow, numerical::sinc_farrow);
+    const auto *data = x.data();
+    vdsp::interp::sinc_into(x, x, ratios, 16, pad);
+    check(x.data() == data, "variable alias retains storage");
+    verify(x, numerical::sinc_variable);
+}
+
 int testGpu() {
     int tested = 0;
     for (auto backend : {Backend::Metal, Backend::Cuda, Backend::OpenCL}) {
         if (!vdsp::backend_enabled(backend)) continue;
         ++tested;
+        testNumerical<float>(backend, 1e-4);
+        for (int taps : {2, 3, 16384}) {
+            Buffer<float> one(1, 0.25f);
+            one.copy_to_device(backend);
+            auto y = vdsp::interp::sinc(one, 1.5, taps, Padding::ReflectPad);
+            y.copy_to_host();
+            check(y.size() == 2 && y[0] == 0.25f && std::abs(y[1] - 0.25f) < 1e-4,
+                  "GPU one-sample tap limits");
+        }
         for (int taps : {32, 63, 64, 128}) {
             for (auto pad : {Padding::ZeroPad, Padding::ClampPad, Padding::ReflectPad, Padding::CircularPad}) {
                 const auto sig = makeSignal(1024, static_cast<unsigned>(300 + taps));
@@ -610,6 +662,8 @@ int testGpu() {
                 cpu.copy_to_device(backend);
                 vdsp::interp::sinc_into(cpu, x, 1.0, taps, pad, backend);
                 check(cpu.device_dirty(), "GPU destination is device-dirty");
+                cpu.copy_to_host();
+                check(toDouble(cpu) == toDouble(x), "GPU identity values");
                 for (FixedRate rate : {FixedRate{147.0 / 160, 147, 160}, FixedRate{std::sqrt(2.0)}}) {
                     auto fixed = vdsp::interp::sinc(x, rate.ratio, taps, pad, backend);
                     check(fixed.device_dirty() && fixed.has_device_allocation(),
@@ -658,6 +712,8 @@ int main(int argc, char **argv) {
     testLengthHelpers<double>();
     testConcurrency<float>();
     testConcurrency<double>();
+    testNumerical<float>(Backend::Cpu, 1e-5);
+    testNumerical<double>(Backend::Cpu, 1e-9);
     testErrors<float>();
     testErrors<double>();
     if (g_failures) {

@@ -1,5 +1,6 @@
 // Each packed sequence must match a separate call, including padded samples.
 #include "vdsp/interp.hpp"
+#include "../fixtures.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -120,6 +121,7 @@ void testMatchesPerSequence(double tol) {
                 }
                 auto seq = std::move(fixed).unpack(true);
                 check(seq.size() == signals.size(), "fixed unpacked count");
+                if (seq.size() != signals.size()) continue;
                 for (std::size_t c = 0; c < seq.size(); ++c) {
                     const auto solo = vdsp::interp::sinc(signals[c], rate, taps, pad);
                     check(maxAbsDiff(seq[c], solo) <= tol, "isolated fixed sequence");
@@ -186,14 +188,66 @@ void testErrors() {
     }
 }
 
+template<typename T>
+void testNumerical(Backend backend, double tolerance) {
+    const auto pad = Padding::ReflectPad;
+    PackedBuffer<T> x(numerical::input<T>(numerical::samples), numerical::starts);
+    PackedBuffer<T> ratios(numerical::input<T>(numerical::ratios), numerical::starts);
+    if (backend != Backend::Cpu) {
+        PackedBuffer<double> wide(Buffer<double>(3, 1.), {0, 1});
+        wide.copy_to_device(backend);
+        expectInvalid("GPU rejects resident packed double", [&] {
+            (void)vdsp::interp::sinc(wide, 1.25, 16, pad, backend);
+        });
+        expectInvalid("GPU rejects implicit packed upload", [&] {
+            (void)vdsp::interp::sinc(x, ratios, 16, pad, backend);
+        });
+        x.copy_to_device(backend);
+        ratios.copy_to_device(backend);
+        auto stale = vdsp::interp::sinc(ratios, 1., 16);
+        expectInvalid("GPU rejects stale packed ratios", [&] {
+            (void)vdsp::interp::sinc(x, stale, 16, pad, backend);
+        });
+        expectInvalid("CPU rejects stale packed signal", [&] {
+            (void)vdsp::interp::sinc(stale, 1., 16, pad, Backend::Cpu);
+        });
+    }
+    auto verify = [&](PackedBuffer<T> &result) {
+        if (backend != Backend::Cpu) {
+            check(result.buffer().device_dirty(), "packed result stays on device");
+            result.copy_to_host();
+        }
+        const auto &expected = numerical::sinc_packed;
+        check(result.indices() == numerical::starts, "packed NumPy sequence starts");
+        if (result.size() != expected.size()) {
+            check(false, "packed NumPy output length");
+            return;
+        }
+        double error = 0, energy = 0;
+        for (std::size_t j = 0; j < result.size(); ++j) {
+            const double diff = result.buffer()[j] - expected[j];
+            error += diff * diff;
+            energy += expected[j] * expected[j];
+        }
+        check(std::sqrt(error / energy) < tolerance, "packed sinc vs NumPy");
+    };
+    auto y = vdsp::interp::sinc(x, ratios.buffer(), 16, pad);
+    verify(y);
+    const auto *data = x.buffer().data();
+    vdsp::interp::sinc_into(x, x, ratios, 16, pad);
+    check(x.buffer().data() == data, "packed variable alias retains storage");
+    verify(x);
+}
+
 int testGpu() {
     int tested = 0;
     for (auto backend : {Backend::Metal, Backend::Cuda, Backend::OpenCL}) {
         if (!vdsp::backend_enabled(backend)) continue;
         ++tested;
+        testNumerical<float>(backend, 1e-4);
         std::vector<Buffer<float>> hostSignals, gpuSignals, ratiosBatch;
-        const std::size_t lengths[] = {7, 200, 350};
-        for (int c = 0; c < 3; ++c) {
+        const std::size_t lengths[] = {1, 7, 200, 350};
+        for (int c = 0; c < 4; ++c) {
             auto s = makeSeqSignal<float>(lengths[c], c == 0 ? 50.0 : 1.0, static_cast<unsigned>(90 + c));
             Buffer<float> sGpu(s);
             sGpu.copy_to_device(backend);
@@ -204,18 +258,27 @@ int testGpu() {
 
         PackedBuffer<float> xbGpu(gpuSignals);
         PackedBuffer<float> rb(ratiosBatch);
+        for (int taps : {2, 3, 16384}) {
+            PackedBuffer<float> small(Buffer<float>{0.25f, 0.5f, -0.25f}, {0, 1});
+            const auto ref = vdsp::interp::sinc(small, 1.5, taps, Padding::ReflectPad);
+            small.copy_to_device(backend);
+            auto y = vdsp::interp::sinc(small, 1.5, taps, Padding::ReflectPad);
+            y.copy_to_host();
+            check(y.indices() == ref.indices() && maxAbsDiff(y.buffer(), ref.buffer()) < 1e-4,
+                  "GPU packed tap limits");
+        }
         for (auto pad : {Padding::ZeroPad, Padding::ClampPad, Padding::ReflectPad, Padding::CircularPad}) {
             for (double rate : {1.25, std::sqrt(2.0)}) {
                 auto fixed = vdsp::interp::sinc(xbGpu, rate, 64, pad, backend);
                 check(fixed.buffer().device_dirty() && fixed.buffer().has_device_allocation(),
                       "fixed packed output stays on device");
                 fixed.copy_to_host();
-                for (std::size_t c = 0; c < fixed.num_sequences(); ++c) {
+                const auto seq = std::move(fixed).unpack(true);
+                check(seq.size() == hostSignals.size(), "GPU fixed output sequence count");
+                if (seq.size() != hostSignals.size()) continue;
+                for (std::size_t c = 0; c < seq.size(); ++c) {
                     const auto ref = vdsp::interp::sinc(hostSignals[c], rate, 64, pad);
-                    for (std::size_t i = 0; i < ref.size(); ++i) {
-                        check(std::abs(fixed.buffer()[fixed.indices()[c] + i] - ref[i]) < 1e-4f,
-                              "GPU fixed packed result matches CPU");
-                    }
+                    check(maxAbsDiff(seq[c], ref) < 1e-4, "GPU fixed packed result matches CPU");
                 }
             }
             auto ybGpu = vdsp::interp::sinc(xbGpu, rb, 64, pad, backend);
@@ -247,6 +310,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--gpu") return testGpu();
     testMatchesPerSequence<float>(1e-6);
     testMatchesPerSequence<double>(1e-12);
+    testNumerical<float>(Backend::Cpu, 1e-5);
+    testNumerical<double>(Backend::Cpu, 1e-9);
     testErrors<float>();
     testErrors<double>();
     if (g_failures) {

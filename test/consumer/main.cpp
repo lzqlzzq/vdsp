@@ -30,7 +30,7 @@ int main() {
     vdsp::Buffer<float> signal(9, 1.0f), cutoff(9, 2.0f);
     if (vdsp::interp::sinc(vdsp::interp::sinc(signal, 2.0, 16), 0.5, 16).size() != signal.size()) return 1;
     auto filtered = vdsp::fir::lowpass(signal, cutoff, 10, 9, 3);
-    if (filtered.size() != 9 || !std::isfinite(filtered[4])) return 1;
+    if (filtered.size() != 9 || !(std::abs(filtered[8] - 1.0f) < 1e-5f)) return 1;
 
     if (!packed_consumer<float>() || !packed_consumer<double>() ||
         !packed_consumer<std::int32_t>() || !packed_consumer<std::uint32_t>() ||
@@ -40,7 +40,7 @@ int main() {
     auto y = vdsp::biquad::lowpass(x, cut, 48000, 0.707, 8);
     const double w = 2 * std::numbers::pi * 1000 / 48000;
     const double b0 = (1 - std::cos(w)) / (2 * (1 + std::sin(w) / (2 * 0.707)));
-    if (y.size() != 19 || std::abs(y[0] - 0.25 * b0) > 1e-12) return 1;
+    if (y.size() != 19 || !(std::abs(y[0] - 0.25 * b0) < 1e-12)) return 1;
 
     const auto *data = x.data();
     vdsp::biquad::lowpass_(x, cut, 48000, 0.707, 8);
@@ -85,7 +85,8 @@ int main() {
     }
 
     auto mixed = vdsp::fir::lowpass(rate, cut, 48000, 9, 8);
-    if (mixed.size() != 19 || !std::isfinite(mixed[10])) return 1;
+    // All nine weights are positive here. The step response increases over this interval.
+    if (mixed.size() != 19 || !(rate[2] < mixed[10] && mixed[10] < rate[10])) return 1;
 
     std::puts("installed runtime-only consumer passed");
     return 0;
