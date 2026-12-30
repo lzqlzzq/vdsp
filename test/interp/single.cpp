@@ -1,6 +1,7 @@
 // Compare both kernels with direct double-precision Kaiser-sinc evaluation.
 #include "vdsp/interp.hpp"
 #include "../fixtures.hpp"
+#include "numerical.hpp"
 #include "core/utils/divider.hpp"
 #include "ops/interp/weights.hpp"
 
@@ -693,7 +694,11 @@ int testGpu() {
 
 int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--gpu") return testGpu();
-    const auto table = vdsp::detail::interp::cached_polyphase_table<float>(16, 4);
+    using vdsp::detail::interp::cached_filter;
+    using vdsp::detail::interp::Filter;
+    const auto table = cached_filter<float>(Filter::Sinc, 16, 4);
+    check(cached_filter<float>(Filter::Upsample, 16, 4).host_dirty(), "upsample table starts host-dirty");
+    check(cached_filter<float>(Filter::Decimate, 16, 4).host_dirty(), "decimator starts host-dirty");
     const auto farrow = vdsp::detail::interp::cached_farrow_weights<float>(16);
     check(table.host_dirty(), "polyphase table starts host-dirty");
     check(farrow.coef.host_dirty() && farrow.normalization.host_dirty(),

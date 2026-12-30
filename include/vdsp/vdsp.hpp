@@ -6,4 +6,5 @@
 #include "vdsp/buffer.hpp"
 #include "vdsp/biquad.hpp"
 #include "vdsp/fir.hpp"
+#include "vdsp/iir.hpp"
 #include "vdsp/interp.hpp"

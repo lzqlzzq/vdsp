@@ -10,6 +10,7 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 // Shared host-side operator execution framework for src/ops/.
@@ -86,6 +87,14 @@ template<typename U, typename... Dims> Halide::Runtime::Buffer<U> host_metadata(
     return result;
 }
 
+// Expose the valid samples of contiguous chunk rows. Keep the original allocation.
+template<typename U>
+void flatten_rows(Halide::Runtime::Buffer<U> &rows, std::int32_t samples) {
+    auto *raw = rows.raw_buffer();
+    raw->dimensions = 1;
+    raw->dim[0].extent = samples;
+}
+
 // Per-invocation operator context managing input validation, metadata lifetime, output binding,
 // wave synchronization, and final host/device dirty-state commitment.
 template<Sample T> class CallContext {
@@ -124,6 +133,11 @@ public:
         if (require_host_span(op_, name, values).size() != static_cast<std::size_t>(input_size()))
             detail::invalid(op_, std::string(name) + " must have the same length as x");
         return HostInput<T>(values);
+    }
+
+    // Return a zero-based host view of a contiguous input sub-range for multi-wave CPU execution.
+    Output input_view(std::int32_t start, std::int32_t length) const {
+        return Output(inputHalide_.data() + start, length);
     }
 
     // Each CPU view borrows a separate slot until sync_wave().
@@ -189,8 +203,20 @@ public:
     // Resolve the variant kernel for backend(), retain buffer descriptors on GPU, and submit work.
     template<typename OutBuf, typename Selector, typename... Args>
     void enqueue(OutBuf &out, Selector selector, Args &&...args) {
+        enqueue_from(inputHalide_, out, selector, std::forward<Args>(args)...);
+    }
+
+    // Chain stages without converting intermediate samples to the public signal type.
+    template<typename InBuf, typename OutBuf, typename Selector, typename... Args>
+    void enqueue_from(const InBuf &input, OutBuf &out, Selector selector, Args &&...args) {
         auto kernel = selector(backend());
-        scope_.enqueue(op_, out, kernel, inputHalide_, stage(args)...);
+        scope_.enqueue(op_, out, kernel, input, stage(args)...);
+    }
+
+    template<typename OutBuf, typename Selector, typename... Args>
+    void enqueue_view(OutBuf &out, const Halide::Runtime::Buffer<T> &input, Selector selector,
+                      Args &&...args) {
+        enqueue_from(input, out, selector, std::forward<Args>(args)...);
     }
 
     // Drain pending GPU kernels and recycle CPU scratch slots before starting another wave.
@@ -202,10 +228,7 @@ public:
     // A literal nullptr requests a new signal. A typed pointer returns the same object by reference.
     template<Signal S> decltype(auto) commit(auto dst) {
         sync_wave();
-        if (flatSize_) {
-            outHalide_.raw_buffer()->dimensions = 1;
-            outHalide_.raw_buffer()->dim[0].extent = flatSize_;
-        }
+        if (flatSize_) flatten_rows(outHalide_, flatSize_);
         outHalide_.set_host_dirty(is_cpu());
         outHalide_.set_device_dirty(!is_cpu());
         if constexpr (std::same_as<decltype(dst), std::nullptr_t>) {

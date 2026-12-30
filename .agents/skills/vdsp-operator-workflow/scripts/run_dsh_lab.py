@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run an interactive DeepSeek-V4-Pro experimental lab session over `dsh acp`.
+"""Run an interactive OpenScale DeepSeek experimental lab session over `dsh acp`.
 
 Designed for Stage T2a of `vdsp-operator-workflow` when Orca's UI new-tab mode
 is Terminal (where native `--agent dsh` is unavailable). By default, write and
@@ -59,7 +59,7 @@ def main() -> int:
     parser.add_argument("--cwd", required=True, type=pathlib.Path, help="Isolated child worktree or scratch directory")
     parser.add_argument("--prompt-file", required=True, type=pathlib.Path, help="Markdown prompt/spec file")
     parser.add_argument("--out-dir", required=True, type=pathlib.Path, help="Directory to write report.md, thought.md, and patch.diff")
-    parser.add_argument("--model", default='["deepseek-account","deepseek-v4-pro"]', help="ACP model config value")
+    parser.add_argument("--model", default='["openscale","deepseek/deepseek-v4.1-flash"]', help="ACP model config value")
     parser.add_argument("--effort", default="high", choices=["off", "low", "high", "max"], help="ACP reasoning_effort")
     parser.add_argument("--read-only", action="store_true", help="Allow only read/search tools; reject edits and shell commands")
     parser.add_argument("--allow-in-place", action="store_true", help="Permit edits even if --cwd does not match an isolated lab naming pattern")
@@ -165,9 +165,14 @@ def main() -> int:
         print(f"[dsh-lab] session={sid} cwd={cwd} mutable={can_mutate}", flush=True)
 
         send({"jsonrpc": "2.0", "id": 3, "method": "session/set_config_option", "params": {"sessionId": sid, "configId": "model", "value": args.model}})
-        wait_response(3)
-        send({"jsonrpc": "2.0", "id": 4, "method": "session/set_config_option", "params": {"sessionId": sid, "configId": "reasoning_effort", "value": args.effort}})
-        wait_response(4)
+        r3, _, _ = wait_response(3)
+        config_opts = r3.get("result", {}).get("configOptions", [])
+        effort_opt = next((o for o in config_opts if o.get("id") == "reasoning_effort"), None)
+        if args.effort and effort_opt is not None:
+            send({"jsonrpc": "2.0", "id": 4, "method": "session/set_config_option", "params": {"sessionId": sid, "configId": "reasoning_effort", "value": args.effort}})
+            wait_response(4)
+        else:
+            print(f"[dsh-lab] model {args.model} does not advertise reasoning_effort; proceeding with default reasoning", flush=True)
 
         send({"jsonrpc": "2.0", "id": 5, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": prompt_text}]}})
         r5, thought_text, reply_text = wait_response(5)

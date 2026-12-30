@@ -24,15 +24,17 @@ translation unit shared between AOT and JIT.
 
 - [Blockwise time-varying FIR filters](operators/fir.md) (`vdsp::fir`)
 - [Blockwise RBJ biquad filters](operators/biquad.md) (`vdsp::biquad`)
-- [Kaiser-windowed sinc interpolation](operators/interp.md) (`vdsp::interp`)
+- [Time-invariant IIR filters](operators/iir.md) (`vdsp::iir`)
+- [Interpolation and integer resampling](operators/interp.md) (`vdsp::interp`)
 
 ## Architecture Decisions
 
-- [Operator namespaces](adr/0001-operator-namespaces.md)
-- [Superseded expression-template pipeline graphs](adr/0002-expression-template-pipeline-graphs.md)
 - [Checked baseline-ISA promise verification](adr/0003-checked-sse2-promise-verification.md)
 
 ## Project Guides
+
+- [Operator roadmap](roadmap.md) — planned extensions to existing operator
+  families and future DSP candidates.
 
 - [Build, presets, and installation](../README.md) — CMake presets, build
   options, and `find_package(vdsp)` consumption.

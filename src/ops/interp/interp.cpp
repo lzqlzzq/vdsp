@@ -10,6 +10,8 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace vdsp::interp {
@@ -24,7 +26,8 @@ constexpr const char *kOutLenOp = "interp::calc_output_length";
 constexpr const char *kInLenOp = "interp::calc_input_length";
 
 int32_t validate_padding(const char *op, int padding) {
-    if (padding < 0 || padding > 3) invalid(op, "invalid padding mode");
+    if (padding < int(Padding::ZeroPad) || padding > int(Padding::CircularPad))
+        invalid(op, "invalid padding mode");
     return static_cast<int32_t>(padding);
 }
 
@@ -144,29 +147,29 @@ template<typename T> int32_t variable_output_count(const char *op, const T *rati
 }
 
 // Reusable host resampling grid:
-// - Farrow mode populates centerIndex and fractionalPhase in [0, 1) for every output sample.
-// - Packed batches also populate per-output sequenceId and per-sequence starts/lengths.
+// - Grid-based kernels populate centerIndex and fractionalPhase in [0, 1) for every output sample.
+// - CPU polynomial batches map each sequence to its output length.
+// - Other batches map each output to its sequence.
 template<typename T> struct SampleGrid {
     std::vector<int32_t> centerIndex;
     std::vector<T> fractionalPhase;
-    std::vector<int32_t> sequenceId;
+    std::vector<int32_t> sequenceMap;
     std::vector<int32_t> sequenceStart;
     std::vector<int32_t> sequenceLength;
     std::vector<int32_t> outputStart;
 
-    void resize(int32_t outputs, std::size_t blocks, bool table) {
+    void resize(int32_t outputs, std::size_t blocks, bool direct, bool poly, bool bySequence) {
         const auto resize_to = [](auto &buffer, std::size_t size) {
             if (size > buffer.capacity()) buffer.reserve(size);
             buffer.resize(size);
         };
-        if (table) {
-            resize_to(outputStart, blocks);
-        } else {
+        if (direct || poly) resize_to(outputStart, blocks);
+        if (!direct) {
             resize_to(centerIndex, static_cast<std::size_t>(outputs));
             resize_to(fractionalPhase, static_cast<std::size_t>(outputs));
         }
         if (blocks) {
-            resize_to(sequenceId, static_cast<std::size_t>(outputs));
+            resize_to(sequenceMap, bySequence ? blocks : static_cast<std::size_t>(outputs));
             resize_to(sequenceStart, blocks);
             resize_to(sequenceLength, blocks);
         }
@@ -174,11 +177,42 @@ template<typename T> struct SampleGrid {
 };
 
 template<typename T>
-SampleGrid<T> &sample_grid(SampleGrid<T> &local, int32_t outputs, std::size_t blocks, bool table) {
+SampleGrid<T> &sample_grid(SampleGrid<T> &local, int32_t outputs, std::size_t blocks,
+                           bool direct, bool poly, bool bySequence) {
     thread_local SampleGrid<T> reusable;
     auto &scratch = outputs > kMaxRetainedOutputs ? local : reusable;
-    scratch.resize(outputs, blocks, table);
+    scratch.resize(outputs, blocks, direct, poly, bySequence);
     return scratch;
+}
+
+template<typename T>
+void fill_padded_row(T *dst, const T *src, int32_t n, int32_t taps, int32_t rowLength,
+                     int32_t padding) {
+    const int64_t left = (taps - 1) / 2;
+    const int64_t right = taps / 2;
+    std::copy(src, src + n, dst + left);
+    const auto pad_value = [&](int64_t p) -> T {
+        switch (static_cast<Padding>(padding)) {
+        case Padding::ZeroPad: return T(0);
+        case Padding::ClampPad: return src[static_cast<std::size_t>(std::clamp<int64_t>(p, 0, n - 1))];
+        case Padding::ReflectPad: {
+            const int64_t period = std::max<int64_t>(2 * (int64_t(n) - 1), 1);
+            const int64_t dist = p < 0 ? -p : p;
+            const int64_t rem = dist % period;
+            return src[static_cast<std::size_t>(std::min(rem, period - rem))];
+        }
+        default: {
+            int64_t rem = p % n;
+            if (rem < 0) rem += n;
+            return src[static_cast<std::size_t>(rem)];
+        }
+        }
+    };
+    for (int64_t p = -left; p < 0; ++p)
+        dst[static_cast<std::size_t>(p + left)] = pad_value(p);
+    for (int64_t p = n; p < int64_t(n) + right; ++p)
+        dst[static_cast<std::size_t>(p + left)] = pad_value(p);
+    std::fill(dst + (n + taps - 1), dst + rowLength, T(0));
 }
 
 template<typename T>
@@ -227,7 +261,7 @@ void fill_variable_grid(SampleGrid<T> &grid, const T *ratios, int32_t start, int
             const double fractionalPhase = o <= base ? 0.0 : (o - base) * invR;
             grid.centerIndex[offset + o] = start + i;
             grid.fractionalPhase[offset + o] = static_cast<T>(std::min(fractionalPhase, lastPhase));
-            if constexpr (Varlen) grid.sequenceId[offset + o] = seq;
+            if constexpr (Varlen) grid.sequenceMap[offset + o] = seq;
         } while (++o < end);
     }
 }
@@ -259,21 +293,106 @@ OutputLayout plan(const char *op, std::size_t length, std::span<const std::size_
     });
 }
 
+enum class Method { Sinc, Linear, Cubic, Decimate, Upsample };
+
+std::size_t integer_length(const char *op, std::size_t n, std::size_t factor, bool up) {
+    if (!n || n > kMaxIndex) invalid(op, "input length must be in [1, INT32_MAX]");
+    if (!factor || factor > kMaxIndex) invalid(op, "factor must be in [1, INT32_MAX]");
+    if (!up) return 1 + (n - 1) / factor;
+    if (n > kMaxIndex / factor) invalid(op, "output length exceeds INT32_MAX");
+    return n * factor;
+}
+
+OutputLayout integer_layout(const char *op, std::size_t n, std::size_t factor, bool up,
+                            std::span<const std::size_t> indices) {
+    const auto length = integer_length(op, n, factor, up);
+    if (indices.empty()) return {length, {}};
+    if (up) {
+        std::vector<std::size_t> starts(indices.begin(), indices.end());
+        for (auto &start : starts) start *= factor;
+        return {length, std::move(starts)};
+    }
+    return output_layout(op, n, indices,
+                         [&](std::size_t, std::size_t size) { return 1 + (size - 1) / factor; });
+}
+
+// Use rectangular storage only for balanced batches. Bound both temporaries,
+// including the tap halo, before computing the dense output product.
 template<Sample T>
-void run_sinc(runtime::CallContext<T> &ctx, const RationalRate *rate, std::span<const T> ratios,
-              int32_t taps, int32_t padding) {
+bool upsample_cpu(runtime::CallContext<T> &ctx, Halide::Runtime::Buffer<T> &out,
+                  std::span<const T> input, int32_t taps, int32_t padding, int32_t factor) {
+    const auto n = ctx.input_size();
+    const auto starts = ctx.indices();
+    if (!ctx.is_multi_sequence()) {
+        // factor >= 2 and n * factor <= INT32_MAX, so the halo fits as well.
+        const int32_t row = n + taps - 1;
+        auto padded = ctx.template scratch_buffer<T>(row);
+        fill_padded_row(padded.data(), input.data(), n, taps, row, padding);
+        auto weights = impl::cached_filter<T>(impl::Filter::Upsample, taps, factor);
+        Halide::Runtime::Buffer<T> view(out.data(), factor, n);
+        ctx.enqueue(view, kernels::interp_upsample<T>, weights, padded);
+        return true;
+    }
+
+    const auto length = [&](std::size_t c) {
+        const auto end = c + 1 < starts.size() ? starts[c + 1] : input.size();
+        return static_cast<int32_t>(end - starts[c]);
+    };
+    int32_t longest = 0;
+    for (std::size_t c = 0; c < starts.size(); ++c) longest = std::max(longest, length(c));
+    constexpr int32_t alignment = impl::kUpsampleVectorBytes / sizeof(T);
+    constexpr int64_t maxExpansion = 2;
+    constexpr int64_t maxBufferBytes = 64 * 1024 * 1024;
+    constexpr int64_t maxBufferSamples = maxBufferBytes / sizeof(T);
+    const int32_t width = (longest + alignment - 1) / alignment * alignment;
+    const int32_t row = width + taps - 1;
+    const auto blocks = static_cast<int32_t>(starts.size());
+    const auto denseSamples = int64_t(blocks) * width;
+    // Use the packed table kernel if either scratch buffer exceeds its limit.
+    if (denseSamples > maxExpansion * n || denseSamples > maxBufferSamples / factor ||
+        int64_t(blocks) * row > maxBufferSamples)
+        return false;
+
+    auto padded = ctx.template scratch_buffer<T>(row, blocks);
+    auto denseOutput = ctx.template scratch_buffer<T>(factor * width, blocks);
+    for (std::size_t c = 0; c < starts.size(); ++c)
+        fill_padded_row(padded.data() + c * row, input.data() + starts[c], length(c),
+                        taps, row, padding);
+    auto weights = impl::cached_filter<T>(impl::Filter::Upsample, taps, factor);
+    Halide::Runtime::Buffer<T> view(denseOutput.data(), factor, width, blocks);
+    ctx.enqueue(view, kernels::interp_upsample_varlen<T>, weights, padded);
+    for (std::size_t c = 0; c < starts.size(); ++c)
+        std::copy_n(denseOutput.data() + c * width * factor, length(c) * factor,
+                    out.data() + starts[c] * factor);
+    return true;
+}
+
+template<Sample T>
+void run_resampler(runtime::CallContext<T> &ctx, Method method, OutputLayout layout,
+                   int32_t taps, int32_t padding, const RationalRate *rate = nullptr,
+                   std::span<const T> ratios = {}, int32_t factor = 1,
+                   std::span<const T> input = {}) {
     const auto indices = ctx.indices();
     const auto n = ctx.input_size();
-    auto [size, starts] = plan(kOp, n, indices, rate, ratios);
+    auto &[size, starts] = layout;
+    const bool polynomial = method == Method::Linear || method == Method::Cubic;
+    const bool integer = method == Method::Upsample || method == Method::Decimate;
+    const bool direct = integer ||
+                        (rate && (polynomial ? rate->num != 0 : rate->uses_polyphase_table(taps)));
     const auto count = static_cast<int32_t>(size);
     const auto outputStarts = ctx.set_output_indices(std::move(starts));
     auto &out = ctx.ensure_output(count);
 
-    const bool table = rate && rate->uses_polyphase_table(taps);
+    if (method == Method::Upsample && factor > 1 && ctx.is_cpu() &&
+        upsample_cpu(ctx, out, input, taps, padding, factor))
+        return;
+
     const auto blocks = ctx.is_multi_sequence() ? indices.size() : 0;
+    const bool bySequence = polynomial && ctx.is_cpu();
     SampleGrid<T> local;
-    auto &grid = sample_grid(local, count, blocks, table);
-    if (!blocks && !table) {
+    auto &grid = direct && !blocks ? local :
+                 sample_grid(local, count, blocks, direct, polynomial, bySequence);
+    if (!blocks && !direct) {
         if (rate)
             fill_fixed_grid(grid, *rate, 0, n, 0, count);
         else
@@ -286,61 +405,108 @@ void run_sinc(runtime::CallContext<T> &ctx, const RationalRate *rate, std::span<
         const auto limit = c + 1 < blocks ? static_cast<int32_t>(outputStarts[c + 1]) : count;
         grid.sequenceStart[c] = start;
         grid.sequenceLength[c] = end - start;
-        if (rate) {
-            if (table)
-                grid.outputStart[c] = offset;
-            else
-                fill_fixed_grid(grid, *rate, start, end - start, offset, limit - offset);
-            std::fill(grid.sequenceId.begin() + offset, grid.sequenceId.begin() + limit,
-                      static_cast<int32_t>(c));
+        if (direct || polynomial) grid.outputStart[c] = offset;
+        if (bySequence) grid.sequenceMap[c] = limit - offset;
+        if (direct || rate) {
+            if (!direct) fill_fixed_grid(grid, *rate, start, end - start, offset, limit - offset);
+            if (!bySequence)
+                std::fill(grid.sequenceMap.begin() + offset, grid.sequenceMap.begin() + limit,
+                          static_cast<int32_t>(c));
+        } else if (bySequence) {
+            fill_variable_grid<false>(grid, ratios.data(), start, end - start, 0, offset);
         } else {
             fill_variable_grid<true>(grid, ratios.data(), start, end - start, static_cast<int32_t>(c),
                                      offset);
         }
     }
 
-    if (table) {
-        auto weights = impl::cached_polyphase_table<T>(taps, rate->num);
-        const auto divider = detail::make_divider(static_cast<std::uint32_t>(rate->num));
-        auto submit = [&](auto selector, auto &&...batch) {
-            ctx.enqueue(out, selector, weights, padding, count, rate->den, divider.magic, divider.shift,
-                        batch...);
-        };
-        if (blocks)
-            submit(kernels::interp_table_varlen<T>, ctx.host_buffer(grid.sequenceStart),
-                   ctx.host_buffer(grid.sequenceLength), ctx.host_buffer(grid.sequenceId),
-                   ctx.host_buffer(grid.outputStart));
-        else
-            submit(kernels::interp_table<T>);
+    // Only packed calls need sequence metadata. Direct clocks and grid interpolation use output starts.
+    const auto submit = [&](auto withStarts, auto single, auto packed, auto &&...args) {
+        if (!blocks) {
+            ctx.enqueue(out, single, args...);
+        } else {
+            const auto batch = [&](auto &&...extra) {
+                ctx.enqueue(out, packed, args..., ctx.host_buffer(grid.sequenceStart),
+                            ctx.host_buffer(grid.sequenceLength), ctx.host_buffer(grid.sequenceMap),
+                            extra...);
+            };
+            if constexpr (decltype(withStarts)::value)
+                batch(ctx.host_buffer(grid.outputStart));
+            else
+                batch();
+        }
+    };
+
+    if (method == Method::Decimate && factor > 1) {
+        auto weights = impl::cached_filter<T>(impl::Filter::Decimate, taps, factor);
+        submit(std::true_type{}, kernels::interp_decimate<T>, kernels::interp_decimate_varlen<T>,
+               weights, padding, count, factor);
+    } else if (direct) {
+        const int32_t num = integer ? factor : rate->num;
+        const int32_t den = integer ? 1 : rate->den;
+        const auto divider = detail::make_divider(static_cast<std::uint32_t>(num));
+        if (polynomial) {
+            submit(std::true_type{}, kernels::interp_polynomial<T>, kernels::interp_polynomial_varlen<T>,
+                   padding, int32_t(method == Method::Cubic), num, count, den, divider.magic,
+                   divider.shift);
+        } else {
+            const auto filter = integer ? impl::Filter::Upsample : impl::Filter::Sinc;
+            auto weights = impl::cached_filter<T>(filter, taps, num);
+            submit(std::true_type{}, kernels::interp_table<T>, kernels::interp_table_varlen<T>,
+                   weights, padding, count, den, divider.magic, divider.shift);
+        }
+    } else if (polynomial) {
+        submit(std::true_type{}, kernels::interp_grid<T>, kernels::interp_grid_varlen<T>, padding,
+               int32_t(method == Method::Cubic), ctx.host_buffer(grid.centerIndex),
+               ctx.host_buffer(grid.fractionalPhase));
     } else {
         auto weights = impl::cached_farrow_weights<T>(taps);
-        auto submit = [&](auto selector, auto &&...batch) {
-            ctx.enqueue(out, selector, weights.coef, padding, weights.normalization,
-                        ctx.host_buffer(grid.centerIndex), ctx.host_buffer(grid.fractionalPhase),
-                        batch...);
-        };
-        if (blocks)
-            submit(kernels::interp_farrow_varlen<T>, ctx.host_buffer(grid.sequenceStart),
-                   ctx.host_buffer(grid.sequenceLength), ctx.host_buffer(grid.sequenceId));
-        else
-            submit(kernels::interp_farrow<T>);
+        submit(std::false_type{}, kernels::interp_farrow<T>, kernels::interp_farrow_varlen<T>,
+               weights.coef, padding, weights.normalization, ctx.host_buffer(grid.centerIndex),
+               ctx.host_buffer(grid.fractionalPhase));
     }
 }
 
 template<Signal S, typename Dst, typename Rate>
-decltype(auto) resample(const S &x, Dst dst, const Rate &rate, std::size_t taps, Padding padding,
-                        std::optional<Backend> backend) {
+decltype(auto) resample(Method method, const S &x, Dst dst, const Rate &rate, std::size_t taps,
+                        Padding padding, std::optional<Backend> backend) {
+    const auto op = method == Method::Linear ? "interp::linear" :
+                    method == Method::Cubic ? "interp::cubic" : kOp;
     const Buffer<typename S::value_type> *alias = nullptr;
     if constexpr (Signal<Rate>) alias = &runtime::samples(rate);
-    return runtime::run_resizing<S>(kOp, x, dst, backend, alias, [&](auto &ctx) {
-        const auto tapCount = validate_taps(kOp, taps);
-        const auto mode = validate_padding(kOp, static_cast<int>(padding));
+    return runtime::run_resizing<S>(op, x, dst, backend, alias, [&](auto &ctx) {
+        const auto tapCount = validate_taps(op, taps);
+        const auto mode = validate_padding(op, static_cast<int>(padding));
+        const auto run = [&](const RationalRate *fixed, std::span<const typename S::value_type> ratios) {
+            auto layout = plan(op, ctx.input_size(), ctx.indices(), fixed, ratios);
+            run_resampler(ctx, method, std::move(layout), tapCount, mode, fixed, ratios);
+        };
         if constexpr (Signal<Rate>) {
-            run_sinc(ctx, nullptr, ctx.require_host_input(rate, "ratios").span(), tapCount, mode);
+            run(nullptr, ctx.require_host_input(rate, "ratios").span());
         } else {
-            const RationalRate fixed(kOp, rate);
-            run_sinc(ctx, &fixed, {}, tapCount, mode);
+            const RationalRate fixed(op, rate);
+            run(&fixed, {});
         }
+    });
+}
+
+template<Signal S, typename Dst>
+decltype(auto) convert_rate(Method method, const S &x, Dst dst, std::size_t factor,
+                            std::size_t taps, Padding padding, std::optional<Backend> backend) {
+    const bool up = method == Method::Upsample;
+    const auto op = up ? "interp::upsample" : "interp::decimate";
+    return runtime::run_resizing<S>(op, x, dst, backend, nullptr, [&](auto &ctx) {
+        const auto tapCount = validate_taps(op, taps);
+        const auto mode = validate_padding(op, static_cast<int>(padding));
+        auto layout = integer_layout(op, ctx.input_size(), factor, up, ctx.indices());
+        const auto product = int64_t(tapCount) * static_cast<int64_t>(factor);
+        if (up && product > impl::kMaxTableValues) invalid(op, "table exceeds 4000000 values");
+        const auto half = product / 2 - (tapCount % 2 == 0);
+        if (!up && 2 * half + 1 > impl::kMaxTaps) invalid(op, "FIR exceeds 16384 taps");
+        std::span<const typename S::value_type> input;
+        if (up && ctx.is_cpu()) input = runtime::samples(x).span();
+        run_resampler(ctx, method, std::move(layout), tapCount, mode, nullptr, {},
+                      static_cast<int32_t>(factor), input);
     });
 }
 }  // namespace
@@ -410,29 +576,137 @@ VDSP_INSTANTIATE_INTERP_HELPERS(double)
 
 template<Signal S>
 S sinc(const S &x, double ratio, std::size_t taps, Padding padding, std::optional<Backend> backend) {
-    return resample(x, nullptr, ratio, taps, padding, backend);
+    return resample(Method::Sinc, x, nullptr, ratio, taps, padding, backend);
 }
 
 template<Signal S>
 S &sinc_into(S &dst, const S &x, double ratio, std::size_t taps, Padding padding,
              std::optional<Backend> backend) {
-    return resample(x, &dst, ratio, taps, padding, backend);
+    return resample(Method::Sinc, x, &dst, ratio, taps, padding, backend);
 }
 
 template<Signal S, CompatibleBuffer<S> C>
 S sinc(const S &x, const C &ratios, std::size_t taps, Padding padding, std::optional<Backend> backend) {
-    return resample(x, nullptr, ratios, taps, padding, backend);
+    return resample(Method::Sinc, x, nullptr, ratios, taps, padding, backend);
 }
 
 template<Signal S, CompatibleBuffer<S> C>
 S &sinc_into(S &dst, const S &x, const C &ratios, std::size_t taps, Padding padding,
              std::optional<Backend> backend) {
-    return resample(x, &dst, ratios, taps, padding, backend);
+    return resample(Method::Sinc, x, &dst, ratios, taps, padding, backend);
 }
 
 VDSP_INSTANTIATE_SIGNAL(sinc);
 VDSP_INSTANTIATE_SIGNAL(sinc_into);
 VDSP_INSTANTIATE_CONTROL(sinc);
 VDSP_INSTANTIATE_CONTROL(sinc_into);
+
+template<Signal S>
+S linear(const S &x, double ratio, Padding padding, std::optional<Backend> backend) {
+    return resample(Method::Linear, x, nullptr, ratio, 2, padding, backend);
+}
+
+template<Signal S>
+S &linear_into(S &dst, const S &x, double ratio, Padding padding,
+               std::optional<Backend> backend) {
+    return resample(Method::Linear, x, &dst, ratio, 2, padding, backend);
+}
+
+template<Signal S, CompatibleBuffer<S> C>
+S linear(const S &x, const C &ratios, Padding padding, std::optional<Backend> backend) {
+    return resample(Method::Linear, x, nullptr, ratios, 2, padding, backend);
+}
+
+template<Signal S, CompatibleBuffer<S> C>
+S &linear_into(S &dst, const S &x, const C &ratios, Padding padding,
+               std::optional<Backend> backend) {
+    return resample(Method::Linear, x, &dst, ratios, 2, padding, backend);
+}
+
+VDSP_INSTANTIATE_SIGNAL(linear);
+VDSP_INSTANTIATE_SIGNAL(linear_into);
+VDSP_INSTANTIATE_CONTROL(linear);
+VDSP_INSTANTIATE_CONTROL(linear_into);
+
+template<Signal S>
+S cubic(const S &x, double ratio, Padding padding, std::optional<Backend> backend) {
+    return resample(Method::Cubic, x, nullptr, ratio, 4, padding, backend);
+}
+
+template<Signal S>
+S &cubic_into(S &dst, const S &x, double ratio, Padding padding,
+              std::optional<Backend> backend) {
+    return resample(Method::Cubic, x, &dst, ratio, 4, padding, backend);
+}
+
+template<Signal S, CompatibleBuffer<S> C>
+S cubic(const S &x, const C &ratios, Padding padding, std::optional<Backend> backend) {
+    return resample(Method::Cubic, x, nullptr, ratios, 4, padding, backend);
+}
+
+template<Signal S, CompatibleBuffer<S> C>
+S &cubic_into(S &dst, const S &x, const C &ratios, Padding padding,
+              std::optional<Backend> backend) {
+    return resample(Method::Cubic, x, &dst, ratios, 4, padding, backend);
+}
+
+VDSP_INSTANTIATE_SIGNAL(cubic);
+VDSP_INSTANTIATE_SIGNAL(cubic_into);
+VDSP_INSTANTIATE_CONTROL(cubic);
+VDSP_INSTANTIATE_CONTROL(cubic_into);
+
+std::size_t calc_decimate_output_length(std::size_t inputLength, std::size_t factor) {
+    return integer_length("interp::calc_decimate_output_length", inputLength, factor, false);
+}
+
+OutputLayout calc_decimate_output_length(std::size_t inputLength, std::size_t factor,
+                                         const std::vector<std::size_t> &indices) {
+    constexpr auto op = "interp::calc_decimate_output_length";
+    if (inputLength > kMaxIndex) invalid(op, "input length exceeds INT32_MAX");
+    detail::require_indices(op, indices, static_cast<int32_t>(inputLength));
+    return integer_layout(op, inputLength, factor, false, indices);
+}
+
+template<Signal S>
+S decimate(const S &x, std::size_t factor, std::size_t taps, Padding padding,
+           std::optional<Backend> backend) {
+    return convert_rate(Method::Decimate, x, nullptr, factor, taps, padding, backend);
+}
+
+template<Signal S>
+S &decimate_into(S &dst, const S &x, std::size_t factor, std::size_t taps, Padding padding,
+                 std::optional<Backend> backend) {
+    return convert_rate(Method::Decimate, x, &dst, factor, taps, padding, backend);
+}
+
+VDSP_INSTANTIATE_SIGNAL(decimate);
+VDSP_INSTANTIATE_SIGNAL(decimate_into);
+
+std::size_t calc_upsample_output_length(std::size_t inputLength, std::size_t factor) {
+    return integer_length("interp::calc_upsample_output_length", inputLength, factor, true);
+}
+
+OutputLayout calc_upsample_output_length(std::size_t inputLength, std::size_t factor,
+                                         const std::vector<std::size_t> &indices) {
+    constexpr auto op = "interp::calc_upsample_output_length";
+    if (inputLength > kMaxIndex) invalid(op, "input length exceeds INT32_MAX");
+    detail::require_indices(op, indices, static_cast<int32_t>(inputLength));
+    return integer_layout(op, inputLength, factor, true, indices);
+}
+
+template<Signal S>
+S upsample(const S &x, std::size_t factor, std::size_t taps, Padding padding,
+           std::optional<Backend> backend) {
+    return convert_rate(Method::Upsample, x, nullptr, factor, taps, padding, backend);
+}
+
+template<Signal S>
+S &upsample_into(S &dst, const S &x, std::size_t factor, std::size_t taps, Padding padding,
+                 std::optional<Backend> backend) {
+    return convert_rate(Method::Upsample, x, &dst, factor, taps, padding, backend);
+}
+
+VDSP_INSTANTIATE_SIGNAL(upsample);
+VDSP_INSTANTIATE_SIGNAL(upsample_into);
 
 }  // namespace vdsp::interp

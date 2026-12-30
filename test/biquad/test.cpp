@@ -1,10 +1,12 @@
 // Compare the affine scan with an independent serial double-precision RBJ filter.
 #include "vdsp/biquad.hpp"
 #include "../fixtures.hpp"
+#include "numerical.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <complex>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -35,33 +37,48 @@ struct Coeffs {
     double b0, b1, b2, a1, a2;
 };
 
-Coeffs designCoeffs(double fc, double sf, double Q, Type type) {
+Coeffs designCoeffs(double fc, double sf, double Q, Type type, double gainDb) {
     fc = std::clamp(fc, sf * 1e-9, sf * 0.5 * (1.0 - 1e-6));
     const double w0 = 2.0 * std::numbers::pi * fc / sf;
     const double cw = std::cos(w0);
     const double sw = std::sin(w0);
     const double alpha = sw / (2.0 * Q);
-    const double a0 = 1.0 + alpha;
-    Coeffs c{};
-    if (type == Type::LowPass) {
-        c.b0 = (1.0 - cw) / 2.0 / a0;
-        c.b1 = (1.0 - cw) / a0;
-        c.b2 = c.b0;
-    } else {
-        c.b0 = (1.0 + cw) / 2.0 / a0;
-        c.b1 = -(1.0 + cw) / a0;
-        c.b2 = c.b0;
+    const double A = std::pow(10.0, gainDb / 40.0);
+    const double beta = 2.0 * std::sqrt(A) * alpha;
+    auto normalize = [](double b0, double b1, double b2, double a0, double a1, double a2) {
+        return Coeffs{b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0};
+    };
+    switch (type) {
+    case Type::LowPass:
+        return normalize((1 - cw) / 2, 1 - cw, (1 - cw) / 2, 1 + alpha, -2 * cw, 1 - alpha);
+    case Type::HighPass:
+        return normalize((1 + cw) / 2, -(1 + cw), (1 + cw) / 2, 1 + alpha, -2 * cw, 1 - alpha);
+    case Type::BandPass:
+        return normalize(alpha, 0, -alpha, 1 + alpha, -2 * cw, 1 - alpha);
+    case Type::Notch:
+        return normalize(1, -2 * cw, 1, 1 + alpha, -2 * cw, 1 - alpha);
+    case Type::AllPass:
+        return normalize(1 - alpha, -2 * cw, 1 + alpha, 1 + alpha, -2 * cw, 1 - alpha);
+    case Type::Peaking:
+        return normalize(1 + alpha * A, -2 * cw, 1 - alpha * A,
+                         1 + alpha / A, -2 * cw, 1 - alpha / A);
+    case Type::LowShelf:
+        return normalize(A * ((A + 1) - (A - 1) * cw + beta), 2 * A * ((A - 1) - (A + 1) * cw),
+                         A * ((A + 1) - (A - 1) * cw - beta), (A + 1) + (A - 1) * cw + beta,
+                         -2 * ((A - 1) + (A + 1) * cw), (A + 1) + (A - 1) * cw - beta);
+    case Type::HighShelf:
+        return normalize(A * ((A + 1) + (A - 1) * cw + beta), -2 * A * ((A - 1) + (A + 1) * cw),
+                         A * ((A + 1) + (A - 1) * cw - beta), (A + 1) - (A - 1) * cw + beta,
+                         2 * ((A - 1) - (A + 1) * cw), (A + 1) - (A - 1) * cw - beta);
     }
-    c.a1 = (-2.0 * cw) / a0;
-    c.a2 = (1.0 - alpha) / a0;
-    return c;
+    throw std::invalid_argument("unknown reference filter");
 }
 
 std::vector<double> reference(const std::vector<double> &x,
                               const std::vector<double> &cutOff,
                               double sf, double Q, size_t chunkSize,
                               Type type,
-                              const std::vector<size_t> &indices = {}) {
+                              const std::vector<size_t> &indices = {}, double gainDb = 0.0) {
     const size_t n = x.size();
     std::vector<double> y(n, 0.0);
     double d1 = 0.0, d2 = 0.0;
@@ -72,7 +89,7 @@ std::vector<double> reference(const std::vector<double> &x,
         for (size_t i = 0; i < len; ++i) {
             logSum += std::log(std::max(cutOff[begin + i], 1e-30));
         }
-        const Coeffs c = designCoeffs(std::exp(logSum / static_cast<double>(len)), sf, Q, type);
+        const Coeffs c = designCoeffs(std::exp(logSum / static_cast<double>(len)), sf, Q, type, gainDb);
         for (size_t i = 0; i < len; ++i) {
             const double xx = x[begin + i];
             const double yy = c.b0 * xx + d1;
@@ -150,6 +167,141 @@ std::vector<T> makeCutoff(size_t n, double f0, double f1, bool sweep) {
         v[i] = static_cast<T>(sweep ? f0 * std::pow(f1 / f0, t) : f0);
     }
     return v;
+}
+
+// Exercise direct, gather and split-chunk execution against the serial recurrence.
+template<vdsp::Sample T>
+void testRbj(Backend backend, double tolerance) {
+    using namespace vdsp::biquad;
+    constexpr size_t chunk = 127;
+    constexpr double sf = 48000, Q = 0.707;
+    const auto signal = makeSignal<T>(8193, 0.25, 98);
+    const auto cutoff = makeCutoff<T>(signal.size(), 200, 3000, true);
+    const std::vector<size_t> starts{0, 1, 37, 254, 615, 616, 7229};
+    const auto cut = toBuffer(cutoff);
+    double worst = 0;
+    auto exercise = [&]<class S, class C>(S x, const C &control, const std::vector<size_t> &indices) {
+        if (backend != Backend::Cpu) x.copy_to_device(backend);
+        auto samples = [](S &v) -> Buffer<T> & {
+            if constexpr (std::same_as<S, PackedBuffer<T>>) return v.buffer();
+            else return v;
+        };
+        auto run = [&](Type type, auto allocate, auto update, auto... gain) {
+            const double gainDb = (0.0 + ... + gain);
+            const auto expected = reference(toDouble(signal), toDouble(cutoff), sf, Q, chunk,
+                                            type, indices, gainDb);
+            auto verify = [&](S &out) {
+                if constexpr (std::same_as<S, PackedBuffer<T>>)
+                    check(out.indices() == indices, "RBJ preserves packed indices");
+                if (backend != Backend::Cpu) {
+                    check(samples(out).device_dirty(), "RBJ output stays on the GPU");
+                    out.copy_to_host();
+                }
+                const auto error = relativeRms(expected, toVector(samples(out)));
+                check(error < tolerance, "RBJ vs serial, type " + std::to_string(static_cast<int>(type)));
+                worst = std::max(worst, error);
+            };
+            auto out = allocate(x, control, sf, Q, gain..., chunk, backend);
+            verify(out);
+            auto work = x;
+            auto *data = samples(work).data();
+            auto &result = update(work, control, sf, Q, gain..., chunk, backend);
+            check(&result == &work && samples(result).data() == data, "RBJ keeps in-place allocation");
+            verify(result);
+        };
+        run(Type::LowPass, lowpass<S, C>, lowpass_<S, C>);
+        run(Type::HighPass, highpass<S, C>, highpass_<S, C>);
+        run(Type::BandPass, bandpass<S, C>, bandpass_<S, C>);
+        run(Type::Notch, notch<S, C>, notch_<S, C>);
+        run(Type::AllPass, allpass<S, C>, allpass_<S, C>);
+        run(Type::Peaking, peaking<S, C>, peaking_<S, C>, 6.0);
+        run(Type::LowShelf, lowshelf<S, C>, lowshelf_<S, C>, -6.0);
+        run(Type::HighShelf, highshelf<S, C>, highshelf_<S, C>, 6.0);
+    };
+    exercise(toBuffer(signal), cut, {});
+    exercise(PackedBuffer<T>(toBuffer(signal), starts), cut, starts);
+    exercise(PackedBuffer<T>(toBuffer(signal), starts), PackedBuffer<T>(cut, starts), starts);
+    std::printf("RBJ f%zu max relative RMS %.8e\n", sizeof(T) * 8, worst);
+}
+
+void testOverloads() {
+    using namespace vdsp::biquad;
+    const auto x = toBuffer(makeSignal<double>(1025, 0.25, 85));
+    const auto cut = toBuffer(makeCutoff<double>(x.size(), 350, 6000, true));
+    for (Type type : {Type::LowPass, Type::HighPass, Type::BandPass, Type::Notch, Type::AllPass,
+                      Type::Peaking, Type::LowShelf, Type::HighShelf}) {
+        const bool eq = type == Type::Peaking || type == Type::LowShelf || type == Type::HighShelf;
+        const double gain = eq ? 0.0 : 200.0;
+        const auto a = filter(x, cut, 48000, 1.5, 64, type, Backend::Cpu);
+        const auto b = filter(x, cut, 48000, 1.5, 64, type, gain, Backend::Cpu);
+        auto c = x, d = x;
+        filter_(c, cut, 48000, 1.5, 64, type, Backend::Cpu);
+        filter_(d, cut, 48000, 1.5, 64, type, gain, Backend::Cpu);
+        check(toVector(a) == toVector(b) && toVector(c) == toVector(d), "gain overload parity");
+        if (eq) {
+            check(relativeRms(toVector(x), toVector(a)) < 1e-12 &&
+                      relativeRms(toVector(x), toVector(c)) < 1e-12, "zero dB identity");
+        }
+    }
+}
+
+// Evaluate the measured impulse response without using the reference coefficients.
+void testFrequencyResponse() {
+    constexpr double sf = 48000, fc = 6000, Q = 1.25;
+    Buffer<double> impulse(1024, 0.0), cut(1024, fc);
+    impulse[0] = 1.0;
+    double worst = 0;
+    for (double gainDb : {-12.0, 12.0}) {
+        const double gain = std::pow(10.0, gainDb / 20);
+        auto test = [&](Type type, double dc, double center, double nyquist) {
+            const auto h = vdsp::biquad::filter(impulse, cut, sf, Q, 64, type, gainDb);
+            auto measure = [&](double hz, double expected) {
+                std::complex<double> response{};
+                for (size_t i = 0; i < h.size(); ++i)
+                    response += std::polar(1.0, -2 * std::numbers::pi * hz * i / sf) * h[i];
+                const double error = std::abs(std::abs(response) - expected);
+                check(error < 1e-12, "RBJ magnitude at " + std::to_string(hz) + " Hz");
+                worst = std::max(worst, error);
+            };
+            measure(0, dc);
+            measure(fc, center);
+            measure(sf / 2, nyquist);
+            if (type == Type::AllPass)
+                for (int bin = 1; bin < 64; ++bin) measure(bin * sf / 128, 1);
+        };
+        test(Type::LowPass, 1, Q, 0);
+        test(Type::HighPass, 0, Q, 1);
+        test(Type::BandPass, 0, 1, 0);
+        test(Type::Notch, 1, 0, 1);
+        test(Type::AllPass, 1, 1, 1);
+        test(Type::Peaking, 1, gain, 1);
+        test(Type::LowShelf, gain, std::sqrt(gain), 1);
+        test(Type::HighShelf, 1, std::sqrt(gain), gain);
+    }
+    std::printf("RBJ max magnitude error %.8e\n", worst);
+}
+
+void testStress() {
+    const auto signal = makeSignal<double>(2049, 0.25, 39);
+    const auto cutoff = makeCutoff<double>(signal.size(), 6000, 12000, true);
+    double worst = 0;
+    auto test = [&](Type type, double Q, double gainDb) {
+        const auto got = vdsp::biquad::filter(toBuffer(signal), toBuffer(cutoff), 48000, Q,
+                                              128, type, gainDb);
+        const auto expected = reference(signal, cutoff, 48000, Q, 128, type, {}, gainDb);
+        const double error = relativeRms(expected, toVector(got));
+        if (!(error < 1e-10))
+            std::printf("stress type %d Q %g gain %g error %.8e\n", static_cast<int>(type),
+                        Q, gainDb, error);
+        check(error < 1e-10, "high Q or extreme gain vs serial");
+        worst = std::max(worst, error);
+    };
+    for (Type type : {Type::LowPass, Type::HighPass, Type::BandPass, Type::Notch, Type::AllPass,
+                      Type::Peaking, Type::LowShelf, Type::HighShelf})
+        test(type, 100.0, 12);
+    for (Type type : {Type::Peaking, Type::LowShelf, Type::HighShelf})
+        for (double gainDb : {-200.0, 200.0}) test(type, 0.707, gainDb);
+    std::printf("RBJ f64 stress max relative RMS %.8e\n", worst);
 }
 
 template<typename T>
@@ -348,7 +500,8 @@ void testDcGain(double sf, const char *label) {
 template<typename T>
 void testPackedFilter(Backend backend, double tolerance, const std::vector<T> &signal,
                       const std::vector<T> &cutoff, const std::vector<size_t> &indices,
-                      size_t chunk, double q, Type type, const std::vector<double> &expected) {
+                      size_t chunk, double q, Type type, const std::vector<double> &expected,
+                      double gainDb = 0.0) {
     PackedBuffer<T> x(toBuffer(signal), indices), cut(toBuffer(cutoff), indices);
     if (backend != Backend::Cpu) x.copy_to_device(backend);
     auto verify = [&](PackedBuffer<T> &out) {
@@ -361,19 +514,31 @@ void testPackedFilter(Backend backend, double tolerance, const std::vector<T> &s
         check(relativeRms(expected, values) < tolerance, "packed filter relative RMS");
         if (values.size() != expected.size()) return;
         for (size_t i = 0; i < values.size(); ++i) {
-            if (!(std::abs(values[i] - expected[i]) < tolerance)) {
+            const double limit = tolerance * std::max(1.0, std::abs(expected[i]));
+            if (!(std::abs(values[i] - expected[i]) < limit)) {
                 check(false, "packed filter sample " + std::to_string(i));
                 break;
             }
         }
     };
-    auto out = type == Type::LowPass ? vdsp::biquad::lowpass(x, cut, 48000, q, chunk)
-                                     : vdsp::biquad::highpass(x, cut, 48000, q, chunk);
+    auto out = [&] {
+        switch (type) {
+        case Type::LowPass: return vdsp::biquad::lowpass(x, cut, 48000, q, chunk);
+        case Type::HighPass: return vdsp::biquad::highpass(x, cut, 48000, q, chunk);
+        case Type::BandPass: return vdsp::biquad::bandpass(x, cut, 48000, q, chunk);
+        case Type::Notch: return vdsp::biquad::notch(x, cut, 48000, q, chunk);
+        case Type::AllPass: return vdsp::biquad::allpass(x, cut, 48000, q, chunk);
+        case Type::Peaking: return vdsp::biquad::peaking(x, cut, 48000, q, gainDb, chunk);
+        case Type::LowShelf: return vdsp::biquad::lowshelf(x, cut, 48000, q, gainDb, chunk);
+        case Type::HighShelf: return vdsp::biquad::highshelf(x, cut, 48000, q, gainDb, chunk);
+        }
+        throw std::runtime_error("unreachable");
+    }();
     verify(out);
-    auto generic = vdsp::biquad::filter(x, cut, 48000, q, chunk, type);
+    auto generic = vdsp::biquad::filter(x, cut, 48000, q, chunk, type, gainDb);
     verify(generic);
     auto *data = x.buffer().data();
-    auto &updated = vdsp::biquad::filter_(x, cut, 48000, q, chunk, type);
+    auto &updated = vdsp::biquad::filter_(x, cut, 48000, q, chunk, type, gainDb);
     check(&updated == &x && data == x.buffer().data(), "packed filter preserves storage");
     verify(x);
 }
@@ -381,18 +546,32 @@ void testPackedFilter(Backend backend, double tolerance, const std::vector<T> &s
 template<typename T>
 void testNumerical(Backend backend, double tolerance) {
     using namespace numerical;
-    auto run = [&](Type type, double q, const auto &expected, const std::vector<T> &cutoff) {
-        testPackedFilter(backend, tolerance, std::vector<T>(samples.begin(), samples.end()),
-                         cutoff, starts, 4, q, type, {expected.begin(), expected.end()});
+    auto run = [&](Type type, double q, const auto &expected, const std::vector<T> &cutoff,
+                   double gainDb = 0.0, double tol = 0.0) {
+        testPackedFilter(backend, tol > 0.0 ? tol : tolerance,
+                         std::vector<T>(samples.begin(), samples.end()), cutoff, starts, 4, q,
+                         type, {expected.begin(), expected.end()}, gainDb);
     };
     const std::vector<T> cutoff(low.begin(), low.end());
     run(Type::LowPass, 0.707, bq_low, cutoff);
     run(Type::HighPass, 0.707, bq_high, cutoff);
+    run(Type::BandPass, 0.707, bq_bandpass, cutoff);
+    run(Type::Notch, 0.707, bq_notch, cutoff);
+    run(Type::AllPass, 0.707, bq_allpass, cutoff);
+    run(Type::Peaking, 0.707, bq_peaking, cutoff, 6.0);
+    run(Type::LowShelf, 0.707, bq_lowshelf, cutoff, -6.0);
+    run(Type::HighShelf, 0.707, bq_highshelf, cutoff, 6.0);
     if (backend == Backend::Cpu) {
+        const double stressTol = std::same_as<T, double> ? 1e-10 : tolerance;
         run(Type::LowPass, 50, bq_resonant, cutoff);
         run(Type::HighPass, 0.1, bq_damped, cutoff);
-        run(Type::LowPass, 0.707, bq_max, std::vector<T>(samples.size(), T(1e8)));
-        run(Type::HighPass, 0.707, bq_min, std::vector<T>(samples.size(), T(1e-35)));
+        run(Type::Peaking, 20.0, bq_peaking_extreme, cutoff, 24.0, stressTol);
+        run(Type::LowShelf, 2.0, bq_lowshelf_extreme, cutoff, -24.0, stressTol);
+        const std::vector<T> huge(samples.size(), T(1e8)), tiny(samples.size(), T(1e-35));
+        run(Type::LowPass, 0.707, bq_max, huge);
+        run(Type::HighPass, 0.707, bq_min, tiny);
+        run(Type::HighShelf, 0.707, bq_highshelf_max, huge, 12.0);
+        run(Type::Notch, 0.707, bq_notch_min, tiny);
     }
 
     // Exercise more than 64 aligned resets or split chunks, including a short tail.
@@ -502,7 +681,17 @@ void testInvalidArguments() {
         check(throwsInvalid([&] { (void)vdsp::biquad::lowpass(signal, cutoff, sf, v, 64); }),
               "invalid Q throws");
     }
-    for (int value : {7, 256, 257, -1, -256}) {
+    const double inf = std::numeric_limits<double>::infinity();
+    for (double gain : {std::nextafter(200.0, inf), std::nextafter(-200.0, -inf),
+                        std::nan(""), inf, -inf}) {
+        check(throwsInvalid([&] {
+                  (void)vdsp::biquad::filter(signal, cutoff, sf, Q, 64, Type::Notch, gain);
+              }), "invalid gain rejected even for non-gain types");
+        check(throwsInvalid([&] {
+                  vdsp::biquad::peaking_(signal, cutoff, sf, Q, gain, 64);
+              }), "invalid gain rejected in place");
+    }
+    for (int value : {8, 256, 257, -1, -256}) {
         check(throwsInvalid([&] {
                   (void)vdsp::biquad::filter(signal, cutoff, sf, Q, 64, static_cast<Type>(value));
               }),
@@ -617,6 +806,82 @@ void checkInvalid(F &&fn, const char *message) {
     check(threw, message);
 }
 
+template<typename T>
+void testCutoffLimits(double tolerance) {
+    using Limits = std::numeric_limits<T>;
+    const double sf = 48000.0, Q = 0.707;
+    // Exercise each position in an odd-length validation scan.
+    const std::vector<T> values{Limits::denorm_min(), Limits::min(), T{1000}, Limits::max(),
+                                Limits::denorm_min(), std::nextafter(Limits::min(), T{0}), Limits::max()};
+    const auto samples = makeSignal<T>(values.size(), 0.25, 18);
+    const auto signal = toBuffer(samples);
+    auto cutoff = toBuffer(values);
+    const auto expected = reference(toDouble(samples), toDouble(values), sf, Q, 1, Type::LowPass);
+    const auto output = vdsp::biquad::lowpass(signal, cutoff, sf, Q, 1);
+    check(relativeRms(expected, toVector(output)) < tolerance, "positive cutoff limits vs serial");
+
+    for (T value : {T{-0.0}, T{+0.0}, -Limits::denorm_min(), T{-1}, Limits::quiet_NaN(),
+                    -Limits::infinity(), Limits::infinity()}) {
+        for (size_t i = 0; i < values.size(); ++i) {
+            cutoff[i] = value;
+            checkInvalid([&] { (void)vdsp::biquad::lowpass(signal, cutoff, sf, Q, 1); },
+                         "reject nonpositive or nonfinite cutoff");
+            cutoff[i] = values[i];
+        }
+    }
+}
+
+void testPackedWaves() {
+    const double sf = 48000.0, Q = 0.707;
+    auto checkWaves = [&](const char *label, const std::vector<size_t> &lengths, size_t chunk) {
+        std::vector<size_t> indices;
+        indices.reserve(lengths.size());
+        size_t n = 0;
+        for (size_t length : lengths) {
+            indices.push_back(n);
+            n += length;
+        }
+        const auto signal = makeSignal<double>(n, 0.25, 77);
+        const auto cutoff = makeCutoff<double>(n, 200.0, 3000.0, true);
+        PackedBuffer<double> px(toBuffer(signal), indices);
+        const auto out = vdsp::biquad::lowpass(px, toBuffer(cutoff), sf, Q, chunk);
+        check(out.indices() == indices, std::string(label) + " preserves packed indices");
+        const auto expected = reference(signal, cutoff, sf, Q, chunk, Type::LowPass, indices);
+        check(relativeRms(expected, toVector(out.buffer())) < 1e-12,
+              std::string(label) + " wave parity vs serial");
+    };
+    // The aligned batch has 196,608 chunks. The mixed batch has a wave boundary at 800,000.
+    checkWaves("aligned", std::vector<size_t>(8, 196608), 8);
+    checkWaves("split mixed", {500000, 300000, 500000, 300017}, 256);
+
+    // At the wave threshold, only the first wave has a constant cutoff.
+    // Equal endpoints must not hide a change or a NaN in an interior task.
+    {
+        constexpr size_t count = 65536 * 16;
+        const std::vector<size_t> indices{0, 384000, 768000, 960000};
+        const auto x = makeSignal<double>(count, 0.25, 31);
+        PackedBuffer<double> batch(toBuffer(x), indices);
+        std::vector<double> cutoff(count, 1500.0);
+        cutoff[900000] = 3000.0;
+        auto control = toBuffer(cutoff);
+        const auto out = vdsp::biquad::lowpass(batch, control, sf, Q, 16);
+        const auto expected = reference(x, cutoff, sf, Q, 16, Type::LowPass, indices);
+        check(relativeRms(expected, toVector(out.buffer())) < 1e-12, "constant and varying waves");
+        control[900000] = std::numeric_limits<double>::quiet_NaN();
+        checkInvalid([&] { (void)vdsp::biquad::lowpass(batch, control, sf, Q, 16); },
+                     "rejects invalid cutoff inside a wave with equal endpoints");
+    }
+
+    constexpr size_t n = 23 * 192000;
+    std::vector<size_t> starts;
+    for (size_t i = 0; i < n; i += 192000) starts.push_back(i);
+    PackedBuffer<double> px(Buffer<double>(n, 0.25), starts);
+    Buffer<double> badCutoff(n, 1500.0);
+    badCutoff[n - 1] = std::numeric_limits<double>::quiet_NaN();
+    checkInvalid([&] { (void)vdsp::biquad::lowpass(px, badCutoff, sf, Q, 32); },
+                 "rejects invalid cutoff in the last wave");
+}
+
 int testGpu() {
     int tested = 0;
     const double sf = 48000, Q = 1.0 / std::sqrt(2.0);
@@ -625,6 +890,7 @@ int testGpu() {
         ++tested;
         testNumerical<float>(backend, 1e-4);
         testInputAliases<float>(backend);
+        testRbj<float>(backend, 1e-4);
         for (int n : {1, 17, 4099}) {
             const auto signal = makeSignal<float>(n, 0.25, 91);
             const auto cutoff = makeCutoff<float>(n, 200.0, 3000.0, true);
@@ -688,6 +954,13 @@ int main(int argc, char **argv) {
             fn();
         };
 
+        run("RBJ accuracy", [] {
+            testRbj<double>(Backend::Cpu, 1e-12);
+            testRbj<float>(Backend::Cpu, 1e-6);
+        });
+        run("RBJ overloads", testOverloads);
+        run("RBJ magnitude", testFrequencyResponse);
+        run("RBJ stress", testStress);
         run("SciPy and packed resets", [&] {
             testNumerical<double>(Backend::Cpu, 1e-12);
             testNumerical<float>(Backend::Cpu, 1e-6);
@@ -714,6 +987,9 @@ int main(int argc, char **argv) {
         run("f32 dc gain", [&] { testDcGain<float>(sf, "f32"); });
         run("f32 degenerate shapes", [&] { testDegenerateShapes<float>(sf, 1e-6, "f32"); });
 
+        run("f64 cutoff limits", [] { testCutoffLimits<double>(1e-12); });
+        run("f32 cutoff limits", [] { testCutoffLimits<float>(1e-6); });
+        run("f64 packed waves", testPackedWaves);
         run("invalid arguments", [&] {
             testInvalidArguments<double>();
             testInvalidArguments<float>();

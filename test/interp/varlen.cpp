@@ -1,6 +1,7 @@
 // Each packed sequence must match a separate call, including padded samples.
 #include "vdsp/interp.hpp"
 #include "../fixtures.hpp"
+#include "numerical.hpp"
 
 #include <algorithm>
 #include <cmath>

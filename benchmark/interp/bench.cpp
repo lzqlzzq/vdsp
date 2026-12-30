@@ -1,4 +1,4 @@
-// End-to-end benchmarks for fixed-rate and variable-rate sinc interpolation (single and packed).
+// End-to-end benchmarks for interpolation and integer rate conversion (single and packed).
 //
 //   ./interp_bench          CPU float/double
 //   ./interp_bench --gpu    every GPU backend included in the build
@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <numbers>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string_view>
@@ -64,6 +65,8 @@ void upload(Buffer<T> &x, Backend backend) {
 }
 
 constexpr double audioRate = 147.0 / 160;
+constexpr int longSignalSamples = 200000;
+constexpr int largeBatchBlocks = 64;
 
 template<typename T>
 void runFixed(const Case &c, Backend backend, double rate = audioRate) {
@@ -76,7 +79,7 @@ void runFixed(const Case &c, Backend backend, double rate = audioRate) {
         return vdsp::interp::sinc(x, rate, static_cast<std::size_t>(c.taps), Padding::ZeroPad, backend);
     };
     const auto outputs = run().size();
-    const double ms = bestMs(run, outputs > 200000 ? 3 : 8);
+    const double ms = bestMs(run, outputs > longSignalSamples ? 3 : 8);
     std::printf("%-10s %-4s %-6s taps=%4d N=%7d M=%7zu  %7.3f ms  (%6.1f Ms/s)\n", c.name,
                 sizeof(T) == 8 ? "f64" : "f32", backendName(backend), c.taps, c.inputLen, outputs, ms,
                 static_cast<double>(outputs) / (ms * 1e3));
@@ -110,7 +113,7 @@ void runSingle(const Case &c, Backend backend) {
         return vdsp::interp::sinc(x, ratios, static_cast<std::size_t>(c.taps), Padding::ZeroPad, backend);
     };
     const auto outLen = run().size();
-    const double ms = bestMs(run, c.inputLen > 200000 ? 3 : 8);
+    const double ms = bestMs(run, c.inputLen > longSignalSamples ? 3 : 8);
     std::printf("%-10s %-4s %-6s taps=%4d N=%7d M=%7zu  %7.3f ms  (%6.1f Ms/s)\n", c.name,
                 sizeof(T) == 8 ? "f64" : "f32", backendName(backend), c.taps, c.inputLen, outLen, ms,
                 static_cast<double>(outLen) / (ms * 1e3));
@@ -146,7 +149,7 @@ void runVarlen(int blocks, int blockLen, int taps, Backend backend, bool fixed =
         return vdsp::interp::sinc(xb, *rb, static_cast<std::size_t>(taps), Padding::ZeroPad, backend);
     };
     const auto totalOut = batch().size();
-    const int reps = blocks >= 64 ? 3 : 8;
+    const int reps = blocks >= largeBatchBlocks ? 3 : 8;
     const double varlenMs = bestMs(batch, reps);
     const double perBlockMs = bestMs(
         [&] {
@@ -166,14 +169,67 @@ void runVarlen(int blocks, int blockLen, int taps, Backend backend, bool fixed =
                 taps, blocks, blockLen, totalOut, varlenMs, perBlockMs, perBlockMs / varlenMs);
 }
 
+template<typename T>
+void runExtensions(Backend backend) {
+    constexpr int n = 48000;
+    std::mt19937 rng(3);
+    std::normal_distribution<double> dist(0.0, 0.25);
+    Buffer<T> x(n), ratios(n);
+    for (int i = 0; i < n; ++i) {
+        x[i] = static_cast<T>(dist(rng));
+        ratios[i] = static_cast<T>(1.0 + 0.15 * std::sin(2 * pi * i / n));
+    }
+    upload(x, backend);
+    const auto measure = [&](const char *name, auto run) {
+        const auto m = run().size();
+        const double ms = bestMs(run, 8);
+        std::printf("%-14s f%zu %-6s N=%d M=%zu %.4f ms %.2f Ms/s\n", name, sizeof(T) * 8,
+                    backendName(backend), n, m, ms, m / (ms * 1e3));
+    };
+    measure("linear", [&] { return vdsp::interp::linear(x, audioRate); });
+    measure("cubic", [&] { return vdsp::interp::cubic(x, audioRate); });
+    measure("linear-var", [&] { return vdsp::interp::linear(x, ratios); });
+    measure("cubic-var", [&] { return vdsp::interp::cubic(x, ratios); });
+    measure("decimate-3", [&] { return vdsp::interp::decimate(x, 3); });
+    measure("upsample-3", [&] { return vdsp::interp::upsample(x, 3); });
+    measure("sinc", [&] { return vdsp::interp::sinc(x, audioRate, 64); });
+
+    std::vector<Buffer<T>> blocks;
+    for (int c = 0; c < 128; ++c) {
+        Buffer<T> block(512 + c % 8);
+        for (auto &v : block) v = static_cast<T>(dist(rng));
+        upload(block, backend);
+        blocks.push_back(std::move(block));
+    }
+    PackedBuffer<T> batch(blocks);
+    const auto packed = [&](const char *name, auto fn) {
+        const auto run = [&] { return fn(batch); };
+        const auto loop = [&] { for (const auto &block : blocks) (void)fn(block); };
+        const auto m = run().size();
+        loop();
+        const double ms = bestMs(run, 8), serial = bestMs(loop, 8);
+        std::printf("%-14s f%zu %-6s blocks=128 M=%zu packed=%.4f ms loop=%.4f ms %.2fx\n",
+                    name, sizeof(T) * 8, backendName(backend), m, ms, serial, serial / ms);
+    };
+    packed("linear-pack", [](const auto &v) { return vdsp::interp::linear(v, audioRate); });
+    packed("cubic-pack", [](const auto &v) { return vdsp::interp::cubic(v, audioRate); });
+    packed("decimate-pack", [](const auto &v) { return vdsp::interp::decimate(v, 3); });
+    packed("upsample-pack", [](const auto &v) { return vdsp::interp::upsample(v, 3); });
+}
+
 #ifdef VDSP_BENCH_SOXR
+// Exclude transients at both ends of each output interval.
+constexpr int toneMargin = 480;
+
 void checkSoxr(soxr_error_t error) {
     if (error) throw std::runtime_error(error);
 }
 
 template<typename T>
-void compareFixedSoxr() {
-    constexpr int n = 48000, m = 44100;
+void compareFixedSoxr(int m = 44100) {
+    constexpr int n = 48000;
+    const double rate = double(m) / n;
+    const char *name = m == n / 3 ? "decimate" : m == n * 3 ? "upsample" : "sinc";
     constexpr auto type = std::is_same_v<T, float> ? SOXR_FLOAT32_I : SOXR_FLOAT64_I;
     const auto tone = [](double t) { return 0.5 * std::sin(2 * pi * t / 64); };
     Buffer<T> x(n);
@@ -185,20 +241,25 @@ void compareFixedSoxr() {
     std::unique_ptr<soxr, decltype(&soxr_delete)> probe(
         soxr_create(n, m, 1, &status, &io, &quality, &runtime), soxr_delete);
     checkSoxr(status);
-    const auto runVdsp = [&] { return vdsp::interp::sinc(x, audioRate, 64); };
+    const auto runVdsp = [&] {
+        if (m == n / 3) return vdsp::interp::decimate(x, 3);
+        if (m == n * 3) return vdsp::interp::upsample(x, 3);
+        return vdsp::interp::sinc(x, rate, 64);
+    };
     const auto runSoxr = [&] {
         Buffer<T> y(m);
         std::size_t used = 0, made = 0;
         checkSoxr(
             soxr_oneshot(n, m, 1, x.data(), n, &used, y.data(), m, &made, &io, &quality, &runtime));
-        if (used != n || made != m) throw std::runtime_error("unexpected libsoxr length");
+        if (used != n || made != static_cast<std::size_t>(m))
+            throw std::runtime_error("unexpected libsoxr length");
         return y;
     };
     const auto error = [&](const Buffer<T> &y) {
-        if (y.size() != m) throw std::runtime_error("unexpected comparison length");
+        if (y.size() != static_cast<std::size_t>(m)) throw std::runtime_error("unexpected comparison length");
         double signal = 0, residual = 0, power = 0;
-        for (int j = 480; j < m - 480; ++j) {
-            const double ref = tone(j / audioRate);
+        for (int j = toneMargin; j < m - toneMargin; ++j) {
+            const double ref = tone(j / rate);
             const double sample = y[j];
             const double diff = sample - ref;
             signal += ref * ref;
@@ -207,13 +268,19 @@ void compareFixedSoxr() {
         }
         return std::pair{std::sqrt(residual / signal), std::abs(std::sqrt(power / signal) - 1)};
     };
+    if (m == 44100) {
+        const auto [linearError, linearGain] = error(vdsp::interp::linear(x, rate));
+        const auto [cubicError, cubicGain] = error(vdsp::interp::cubic(x, rate));
+        std::printf("tone f%zu N=%d M=%d linearRMS=%.3e gainErr=%.3e cubicRMS=%.3e gainErr=%.3e\n",
+                    sizeof(T) * 8, n, m, linearError, linearGain, cubicError, cubicGain);
+    }
     const auto [vdspError, vdspGain] = error(runVdsp());
     const auto [soxrError, soxrGain] = error(runSoxr());
     const double vdspMs = bestMs(runVdsp, 8);
     const double soxrMs = bestMs(runSoxr, 8);
-    std::printf("%s HQ oneshot engine=%s threads=1 rate=147/160 f%zu N=%d M=%d taps=64 "
+    std::printf("%s HQ oneshot engine=%s threads=1 op=%s f%zu N=%d M=%d taps=64 "
                 "vdsp=%.3f ms rawRMS=%.3e gainErr=%.3e soxr=%.3f ms rawRMS=%.3e gainErr=%.3e\n",
-                soxr_version(), soxr_engine(probe.get()), sizeof(T) * 8, n, m, vdspMs, vdspError,
+                soxr_version(), soxr_engine(probe.get()), name, sizeof(T) * 8, n, m, vdspMs, vdspError,
                 vdspGain, soxrMs, soxrError, soxrGain);
 }
 
@@ -266,7 +333,7 @@ void compareSoxr() {
             const double rate = rates[b % 2];
             const int count = static_cast<int>(block * rate);
             double power = 0;
-            for (int j = 480; j < count - 480; ++j) {
+            for (int j = toneMargin; j < count - toneMargin; ++j) {
                 const double ref = tone(b * block + j / rate);
                 const double sample = y[offset + j];
                 power += sample * sample;
@@ -274,7 +341,7 @@ void compareSoxr() {
                 signal += ref * ref;
                 residual += diff * diff;
             }
-            const double gain = std::sqrt(8 * power / (count - 960));
+            const double gain = std::sqrt(8 * power / (count - 2 * toneMargin));
             worstGain = std::max(worstGain, std::abs(gain - 1));
             offset += count;
         }
@@ -302,11 +369,25 @@ int main(int argc, char **argv) {
     };
     const int fixedLen = static_cast<int>(vdsp::interp::calc_input_length(4096, audioRate));
     try {
+        if (argc > 1 && std::string_view(argv[1]) == "--smoke") {
+            runExtensions<float>(Backend::Cpu);
+            runExtensions<double>(Backend::Cpu);
+#ifdef VDSP_BENCH_SOXR
+            for (int m : {44100, 16000, 144000}) {
+                compareFixedSoxr<float>(m);
+                compareFixedSoxr<double>(m);
+            }
+#else
+            std::puts("SKIP: libsoxr development files unavailable at configure time");
+#endif
+            return 0;
+        }
         if (gpu) {
             int tested = 0;
             for (auto backend : {Backend::Metal, Backend::Cuda, Backend::OpenCL}) {
                 if (!vdsp::backend_enabled(backend)) continue;
                 ++tested;
+                runExtensions<float>(backend);
                 runFixedCases<float>(backend);
                 runVarlen<float>(64, fixedLen, 64, backend, true);
                 for (const auto &c : cases) runSingle<float>(c, backend);
@@ -314,6 +395,8 @@ int main(int argc, char **argv) {
             }
             if (!tested) std::printf("SKIP: no GPU backend built\n");
         } else {
+            runExtensions<float>(Backend::Cpu);
+            runExtensions<double>(Backend::Cpu);
             runFixedCases<float>(Backend::Cpu);
             runFixedCases<double>(Backend::Cpu);
             for (int blocks : {1, 64, 256}) runVarlen<float>(blocks, fixedLen, 63, Backend::Cpu, true);
@@ -326,8 +409,10 @@ int main(int argc, char **argv) {
             runVarlen<float>(64, 4096, 64, Backend::Cpu);
             runVarlen<double>(64, 4096, 128, Backend::Cpu);
 #ifdef VDSP_BENCH_SOXR
-            compareFixedSoxr<float>();
-            compareFixedSoxr<double>();
+            for (int m : {44100, 16000, 144000}) {
+                compareFixedSoxr<float>(m);
+                compareFixedSoxr<double>(m);
+            }
             compareSoxr<float>();
             compareSoxr<double>();
 #else

@@ -73,6 +73,7 @@ endif()
 include(cmake/VdspOperators.cmake)
 add_subdirectory(src/core/buffer)
 add_subdirectory(src/ops/biquad)
+add_subdirectory(src/ops/iir)
 add_subdirectory(src/ops/interp)
 add_subdirectory(src/ops/fir)
 
