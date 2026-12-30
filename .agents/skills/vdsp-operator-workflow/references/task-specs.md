@@ -34,7 +34,7 @@ Implement the approved baseline for `vdsp::<operator>` in `/path/to/workspace` w
 
 ## Deliverables
 1. `include/vdsp/<operator>.hpp` and `src/ops/<operator>/{CMakeLists.txt,kernel.cpp,<operator>.cpp,...}` sharing one Halide algorithm graph across AOT and JIT through `src/core/runtime/operator.hpp` and `cmake/VdspPipelines.cmake`.
-2. Independent `double`-precision reference tests in `test/<operator>/` (sharing zero production table/grid code) covering parameter extremes, identity/DC invariants, `varlen` per-sequence equivalence, pre-allocation `INT32_MAX` overflow checks, multi-thread concurrency, residency/dirty flags, and `--gpu` skip code `77`.
+2. SciPy or NumPy comparisons in `test/<operator>/` following the numerical reference rules in `CONTRIBUTING.md`. Cover parameter extremes, identity/DC invariants, `varlen` per-sequence equivalence, pre-allocation `INT32_MAX` overflow checks, multi-thread concurrency, residency/dirty flags, and `--gpu` skip code `77`.
 3. Runnable examples (`example/<operator>/`), benchmark target (`benchmark/<operator>/`), `test/consumer/main.cpp` integration, and `docs/operators/<operator>.md`.
 4. Verify `AOT-Debug`, `AOT-Release`, `JIT-Debug`, `JIT-Release`, and `-check_unsafe_promises` CTest (`0` failures), then freeze copies of `libvdsp.so*` and `<operator>_bench` with `sha256sum` under `build/<run>/baseline/`.
 5. Attach `build/<run>/t1-baseline-report.md` via `--report-path` in `worker_done`.
@@ -133,6 +133,6 @@ Placement: this machine (local), final readability gate.
 
 1. **Exit Gate Verdict Table**: Explicit `PASS`/`FAIL` for Gates `C1` (Correctness & Bounds), `C2` (Codegen & IR Hygiene), `C3` (Package & ABI Hygiene), `C4` (Roofline & External Reference), `C5` (Batching & Non-Regression), and `C6` (Documentation & Evidence).
 2. **Environment & Configuration**: CPU/GPU hardware, OS, compiler version & flags, CMake/Ninja versions, Halide commit, AOT targets exercised, skipped tests, and unverified platforms/devices.
-3. **Correctness & Accuracy Matrix**: Table of max error (for example relative RMS) across `AOT`/`JIT` × `Debug`/`Release` × `float`/`double` × modes vs declared strict limits, stating input signal composition, parameter ranges, and reference definition.
+3. **Correctness & Accuracy Matrix**: Reproduce the SciPy or NumPy comparison. Record library versions, functions, dtypes, input signals, and parameter ranges. Report measured errors across `AOT`/`JIT` × `Debug`/`Release` × `float`/`double` × modes against the declared limits.
 4. **Codegen, Symbol & Package Audit**: Results from `audit_operator.py`, multi-target fallback check, `nm -D`, `ldd`, and standalone `test/consumer`.
 5. **Paired Statistical Benchmarks & External Reference Comparison**: Interleaved median and min–max range tables (`1-thread` and `multi-thread`, single and `varlen` speedup, stage-only timings), explicitly recording timing boundaries and external reference metadata (`libsoxr` version, quality recipe, engine name, control granularity, and thread count).

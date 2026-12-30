@@ -7,4 +7,5 @@ endif()
 
 add_test(NAME iir_test COMMAND iir_test)
 add_test(NAME iir_gpu_test COMMAND iir_test --gpu)
-set_tests_properties(iir_gpu_test PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(iir_test PROPERTIES LABELS "cpu;iir")
+set_tests_properties(iir_gpu_test PROPERTIES LABELS "gpu;iir" SKIP_RETURN_CODE 77)

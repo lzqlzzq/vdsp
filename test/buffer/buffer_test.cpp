@@ -251,11 +251,53 @@ void testContracts() {
     check(outOfRange, "sequence_length out_of_range");
 }
 
+template<vdsp::BufferElement T>
+void testTransfers(Backend backend) {
+    Buffer<T> x{T(1), T(2), T(3), T(4), T(5)};
+    x.copy_to_device(backend);
+    check(x.has_device_allocation() && x.backend() == backend, "GPU upload");
+    Buffer<T> copy(x);
+    check(copy.has_device_allocation() && copy.device_dirty() && copy.backend() == backend,
+          "GPU deep copy stays on device");
+    copy.copy_to_host();
+    for (std::size_t i = 0; i < 5; ++i) check(copy[i] == static_cast<T>(i + 1), "GPU copy values");
+
+    PackedBuffer<T> packed(std::move(x), {0, 2, 3});
+    auto views = packed.unpack(true);
+    check(views.size() == 3 && views[0].backend() == backend && views[2].backend() == backend,
+          "GPU inplace unpack");
+    PackedBuffer<T> repacked(std::span<const Buffer<T>>(views), true);
+    check(repacked.backend() == backend && repacked.size() == 5, "GPU zero-copy inplace repack");
+    repacked.copy_to_host();
+    for (std::size_t i = 0; i < 5; ++i) {
+        check(repacked.buffer()[i] == static_cast<T>(i + 1), "GPU repack values");
+    }
+    expectInvalid([&] { packed.buffer().device_free(); });
+    expectInvalid([&] { views[1].device_free(); });
+    PackedBuffer<T> pair(std::span<const Buffer<T>>(views).first(2));
+    check(pair.buffer().device_dirty() && !pair.buffer().host_dirty(), "GPU copy-pack flags");
+    pair.copy_to_host();
+    check(pair.buffer()[0] == 1 && pair.buffer()[2] == 3, "GPU copy-pack data");
+    auto copies = packed.unpack(false);
+    check(copies[2].copy_to_host()[1] == 5, "GPU copy-unpack data");
+
+    copy.device_free();
+    copy.device_free();
+    copy.copy_to_device(backend);
+    check(copy.backend() == backend, "unique owner re-upload");
+}
+
 int testGpu() {
     bool tested = false;
     for (auto backend : {Backend::Metal, Backend::Cuda, Backend::OpenCL}) {
         if (!vdsp::backend_enabled(backend)) continue;
         tested = true;
+        testTransfers<float>(backend);
+        testTransfers<double>(backend);
+        testTransfers<std::int32_t>(backend);
+        testTransfers<std::uint32_t>(backend);
+        testTransfers<std::int64_t>(backend);
+        testTransfers<std::uint64_t>(backend);
         auto write = [&](Buffer<float> &dst, float value) {
             (void)dst.backend();
             Buffer<float> source(dst.size(), value);
@@ -270,34 +312,10 @@ int testGpu() {
         write(early.buffer(), 4);
         cpuRepack.copy_to_host();
         check(cpuRepack.buffer()[0] == 4, "view created before parent upload sees GPU writes");
-        Buffer<float> x{1.f, 2.f, 3.f, 4.f, 5.f};
-        x.copy_to_device(backend);
-        check(x.has_device_allocation() && x.backend() == backend, "GPU upload");
-        Buffer<float> copy(x);
-        check(copy.has_device_allocation() && copy.device_dirty() && copy.backend() == backend,
-              "GPU deep copy stays on device");
-        copy.copy_to_host();
-        for (std::size_t i = 0; i < 5; ++i) check(copy[i] == static_cast<float>(i + 1), "GPU copy values");
-
-        PackedBuffer<float> packed(std::move(x), {0, 2, 3});
+        PackedBuffer<float> packed(Buffer<float>{1.f, 2.f, 3.f, 4.f, 5.f}, {0, 2, 3});
+        packed.copy_to_device(backend);
         auto views = packed.unpack(true);
-        check(views.size() == 3 && views[0].backend() == backend && views[2].backend() == backend,
-              "GPU inplace unpack");
         PackedBuffer<float> repacked(std::span<const Buffer<float>>(views), true);
-        check(repacked.backend() == backend && repacked.size() == 5, "GPU zero-copy inplace repack");
-        repacked.copy_to_host();
-        for (std::size_t i = 0; i < 5; ++i) {
-            check(repacked.buffer()[i] == static_cast<float>(i + 1), "GPU repack values");
-        }
-        expectInvalid([&] { packed.buffer().device_free(); });
-        expectInvalid([&] { views[1].device_free(); });
-        PackedBuffer<float> pair(std::span<const Buffer<float>>(views).first(2));
-        check(pair.buffer().device_dirty() && !pair.buffer().host_dirty(), "GPU copy-pack flags");
-        pair.copy_to_host();
-        check(pair.buffer()[0] == 1 && pair.buffer()[2] == 3, "GPU copy-pack data");
-        auto copies = packed.unpack(false);
-        check(copies[2].copy_to_host()[1] == 5, "GPU copy-unpack data");
-
         write(views[0], 2);
         check(packed.buffer().device_dirty() && !views[1].device_dirty(), "GPU slice marks parent");
         repacked.copy_to_host();
@@ -337,11 +355,6 @@ int testGpu() {
         survivor[0].device_free();
         survivor[0].copy_to_device(backend);
         check(survivor[0].backend() == backend, "unique external re-upload");
-        copy.device_free();
-        copy.device_free();
-        copy.copy_to_device(backend);
-        check(copy.backend() == backend, "unique owner re-upload");
-
         Buffer<float> host{1.f, 2.f};
         expectInvalid([&] {
             std::vector<Buffer<float>> mixed{host, views[0]};

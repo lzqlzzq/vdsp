@@ -1,5 +1,6 @@
 // Compare the affine scan with an independent serial double-precision RBJ filter.
 #include "vdsp/biquad.hpp"
+#include "../fixtures.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -136,6 +137,7 @@ std::vector<double> toDouble(const std::vector<T> &v) {
 
 template<typename T>
 double relativeRms(const std::vector<double> &ref, const std::vector<T> &got) {
+    if (got.size() != ref.size() || ref.empty()) return std::numeric_limits<double>::infinity();
     double signal = 0.0, error = 0.0;
     for (size_t i = 0; i < ref.size(); ++i) {
         signal += ref[i] * ref[i];
@@ -310,6 +312,9 @@ void testConstantCutoff(double sf, double tolerance, const char *label) {
 
     for (size_t chunk : {size_t(1), size_t(7), size_t(64), size_t(128), size_t(256),
                          size_t(1024), size_t(48000), size_t(50000)}) {
+        const auto high = vdsp::biquad::highpass(toBuffer(signal), toBuffer(cutoff), sf, Q, chunk);
+        const auto highRef = reference(toDouble(signal), toDouble(cutoff), sf, Q, chunk, Type::HighPass);
+        check(relativeRms(highRef, toVector(high)) < tolerance, "constant highpass vs serial");
         auto out = vdsp::biquad::lowpass(toBuffer(signal), toBuffer(cutoff), sf, Q, chunk);
         auto ref = reference(toDouble(signal), toDouble(cutoff), sf, Q, chunk, Type::LowPass);
         const double rel = relativeRms(ref, toVector(out));
@@ -409,6 +414,8 @@ void testVarlenMatchesPerSequence(double sf, double tolerance, const char *label
     auto concatenated =
         toVector(vdsp::biquad::lowpass(px, toBuffer(cutoff), sf, Q, chunk).buffer());
 
+    check(concatenated.size() == n, "packed concatenated length");
+    if (concatenated.size() != n) return;
     for (size_t s = 0; s < indices.size(); ++s) {
         const size_t begin = indices[s];
         const size_t end = (s + 1 < indices.size()) ? indices[s + 1] : n;
@@ -438,7 +445,7 @@ void testInPlace(double sf, const char *label) {
         auto buffer = toBuffer(signal);
         auto *origPtr = buffer.data();
         vdsp::biquad::highpass_(buffer, cutoffBuffer, sf, Q, chunk);
-        check(buffer.data() == origPtr &&
+        check(expected.size() == n && buffer.size() == n && buffer.data() == origPtr &&
                   std::memcmp(buffer.data(), expected.data(), n * sizeof(T)) == 0,
               std::string(label) + " in-place fixed chunk=" + std::to_string(chunk));
     }
@@ -448,7 +455,7 @@ void testInPlace(double sf, const char *label) {
     auto expectedVar = toVector(vdsp::biquad::lowpass(px, cutoffBuffer, sf, Q, 256).buffer());
     auto *varPtr = px.buffer().data();
     vdsp::biquad::lowpass_(px, cutoffBuffer, sf, Q, 256);
-    check(px.buffer().data() == varPtr &&
+    check(expectedVar.size() == n && px.size() == n && px.buffer().data() == varPtr &&
               std::memcmp(px.buffer().data(), expectedVar.data(), n * sizeof(T)) == 0,
           std::string(label) + " in-place varlen");
 
@@ -458,7 +465,8 @@ void testInPlace(double sf, const char *label) {
         toVector(vdsp::biquad::lowpass(alignedBuf, cutoffBuffer, sf, Q, 256).buffer());
     auto *data = alignedBuf.buffer().data();
     auto &result = (vdsp::biquad::lowpass_(alignedBuf, cutoffBuffer, sf, Q, 256));
-    check(&result == &alignedBuf && result.buffer().data() == data &&
+    check(expectedAligned.size() == n && result.size() == n && &result == &alignedBuf &&
+              result.buffer().data() == data &&
               std::memcmp(data, expectedAligned.data(), n * sizeof(T)) == 0,
           std::string(label) + " in-place varlen aligned (no split chunks)");
 }
@@ -471,6 +479,8 @@ void testDcGain(double sf, const char *label) {
     auto cutoff = toBuffer(makeCutoff<T>(n, 500.0, 20000.0, false));
 
     auto low = vdsp::biquad::lowpass(ones, cutoff, sf, Q, 256);
+    check(low.size() == n, "lowpass DC length");
+    if (low.size() != n) return;
     double lowTail = 0.0;
     for (size_t i = n - 1000; i < n; ++i) lowTail += static_cast<double>(low[i]);
     lowTail /= 1000.0;
@@ -478,6 +488,8 @@ void testDcGain(double sf, const char *label) {
           std::string(label) + " lowpass DC gain=" + std::to_string(lowTail));
 
     auto high = vdsp::biquad::highpass(ones, cutoff, sf, Q, 256);
+    check(high.size() == n, "highpass DC length");
+    if (high.size() != n) return;
     double highTail = 0.0;
     for (size_t i = n - 1000; i < n; ++i) highTail += std::fabs(static_cast<double>(high[i]));
     highTail /= 1000.0;
@@ -485,22 +497,88 @@ void testDcGain(double sf, const char *label) {
 }
 
 template<typename T>
-void testDegenerateShapes(double sf, const char *label) {
-    const double Q = 1.0 / std::sqrt(2.0);
-    {
-        auto signal = makeSignal<T>(1, 0.25, 3);
-        auto cutoff = makeCutoff<T>(1, 1000.0, 20000.0, false);
-        auto out = vdsp::biquad::lowpass(toBuffer(signal), toBuffer(cutoff), sf, Q, 1);
-        check(out.size() == 1, std::string(label) + " single sample length");
+void testPackedFilter(Backend backend, double tolerance, const std::vector<T> &signal,
+                      const std::vector<T> &cutoff, const std::vector<size_t> &indices,
+                      size_t chunk, double q, Type type, const std::vector<double> &expected) {
+    PackedBuffer<T> x(toBuffer(signal), indices), cut(toBuffer(cutoff), indices);
+    if (backend != Backend::Cpu) x.copy_to_device(backend);
+    auto verify = [&](PackedBuffer<T> &out) {
+        check(out.indices() == indices, "packed reset positions");
+        if (backend != Backend::Cpu) {
+            check(out.buffer().device_dirty(), "packed result stays on device");
+            out.copy_to_host();
+        }
+        const auto values = toVector(out.buffer());
+        check(relativeRms(expected, values) < tolerance, "packed filter relative RMS");
+        if (values.size() != expected.size()) return;
+        for (size_t i = 0; i < values.size(); ++i) {
+            if (!(std::abs(values[i] - expected[i]) < tolerance)) {
+                check(false, "packed filter sample " + std::to_string(i));
+                break;
+            }
+        }
+    };
+    auto out = type == Type::LowPass ? vdsp::biquad::lowpass(x, cut, 48000, q, chunk)
+                                     : vdsp::biquad::highpass(x, cut, 48000, q, chunk);
+    verify(out);
+    auto generic = vdsp::biquad::filter(x, cut, 48000, q, chunk, type);
+    verify(generic);
+    auto *data = x.buffer().data();
+    auto &updated = vdsp::biquad::filter_(x, cut, 48000, q, chunk, type);
+    check(&updated == &x && data == x.buffer().data(), "packed filter preserves storage");
+    verify(x);
+}
+
+template<typename T>
+void testNumerical(Backend backend, double tolerance) {
+    using namespace numerical;
+    auto run = [&](Type type, double q, const auto &expected, const std::vector<T> &cutoff) {
+        testPackedFilter(backend, tolerance, std::vector<T>(samples.begin(), samples.end()),
+                         cutoff, starts, 4, q, type, {expected.begin(), expected.end()});
+    };
+    const std::vector<T> cutoff(low.begin(), low.end());
+    run(Type::LowPass, 0.707, bq_low, cutoff);
+    run(Type::HighPass, 0.707, bq_high, cutoff);
+    if (backend == Backend::Cpu) {
+        run(Type::LowPass, 50, bq_resonant, cutoff);
+        run(Type::HighPass, 0.1, bq_damped, cutoff);
+        run(Type::LowPass, 0.707, bq_max, std::vector<T>(samples.size(), T(1e8)));
+        run(Type::HighPass, 0.707, bq_min, std::vector<T>(samples.size(), T(1e-35)));
     }
-    {
-        std::vector<T> signal = {static_cast<T>(0.5), static_cast<T>(-0.25), static_cast<T>(0.75)};
-        std::vector<T> cutoff = {static_cast<T>(1000.0), static_cast<T>(1000.0), static_cast<T>(1000.0)};
-        std::vector<size_t> indices = {0, 1, 2};
-        PackedBuffer<T> px(toBuffer(signal), indices);
-        auto out = toVector(vdsp::biquad::lowpass(px, toBuffer(cutoff), sf, Q, 2).buffer());
-        auto ref = reference(toDouble(signal), toDouble(cutoff), sf, Q, 2, Type::LowPass, indices);
-        check(relativeRms(ref, out) < 1e-6, std::string(label) + " varlen one-sample sequences");
+
+    // Exercise more than 64 aligned resets or split chunks, including a short tail.
+    constexpr size_t chunk = 16, n = 80 * chunk + 3;
+    const auto signal = makeSignal<T>(n, 0.25, 73);
+    const auto sweep = makeCutoff<T>(n, 200, 3000, true);
+    for (size_t offset : {0, 5}) {
+        std::vector<size_t> indices{0};
+        for (size_t i = chunk + offset; i < n; i += chunk) indices.push_back(i);
+        for (auto type : {Type::LowPass, Type::HighPass}) {
+            const auto ref = reference(toDouble(signal), toDouble(sweep), 48000, 0.707, chunk,
+                                       type, indices);
+            testPackedFilter(backend, tolerance, signal, sweep, indices, chunk, 0.707, type, ref);
+        }
+    }
+}
+
+template<typename T>
+void testDegenerateShapes(double sf, double tolerance, const char *label) {
+    const double Q = 1.0 / std::sqrt(2.0);
+    for (auto type : {Type::LowPass, Type::HighPass}) {
+        const std::vector<T> signal{T(0.5)}, cutoff{T(1000)};
+        auto x = toBuffer(signal), cut = toBuffer(cutoff);
+        const auto ref = reference(toDouble(signal), toDouble(cutoff), sf, Q, 1, type);
+        auto out = type == Type::LowPass ? vdsp::biquad::lowpass(x, cut, sf, Q, 1)
+                                         : vdsp::biquad::highpass(x, cut, sf, Q, 1);
+        if (type == Type::LowPass) vdsp::biquad::lowpass_(x, cut, sf, Q, 1);
+        else vdsp::biquad::highpass_(x, cut, sf, Q, 1);
+        check(relativeRms(ref, toVector(out)) < tolerance && relativeRms(ref, toVector(x)) < tolerance,
+              std::string(label) + " single sample vs serial");
+
+        const std::vector<T> values{T(0.5), T(-0.25), T(0.75)}, freqs(3, T(1000));
+        const std::vector<size_t> indices{0, 1, 2};
+        const auto expected = reference(toDouble(values), toDouble(freqs), sf, Q, 2, type, indices);
+        testPackedFilter(Backend::Cpu, tolerance, values, freqs, indices, 2, Q, type, expected);
     }
 }
 
@@ -527,6 +605,9 @@ void testChunkTails(double sf, double tolerance) {
     for (size_t chunk : {1, 2, 3, 4, 5, 6, 7, 9, 13, 31, 128, 258, 259}) {
         auto x = toBuffer(signal);
         const auto fixed = vdsp::biquad::highpass(x, cut, sf, 0.707, chunk);
+        const auto highRef = reference(toDouble(signal), toDouble(cutoff), sf, 0.707, chunk,
+                                       Type::HighPass);
+        check(relativeRms(highRef, toVector(fixed)) < tolerance, "highpass chunk tail vs serial");
         vdsp::biquad::highpass_(x, cut, sf, 0.707, chunk);
         check(toVector(x) == toVector(fixed), "fixed chunk tail in-place parity");
 
@@ -565,10 +646,13 @@ void testInvalidArguments() {
           "mismatched cutOff length throws");
     check(throwsInvalid([&] { (void)vdsp::biquad::lowpass(signal, cutoff, sf, Q, 0); }),
           "chunkSize 0 throws");
-    check(throwsInvalid([&] { (void)vdsp::biquad::lowpass(signal, cutoff, 0.0, Q, 64); }),
-          "sf 0 throws");
-    check(throwsInvalid([&] { (void)vdsp::biquad::lowpass(signal, cutoff, sf, 0.0, 64); }),
-          "Q 0 throws");
+    for (double v : {0., -1., std::numeric_limits<double>::infinity(),
+                     std::numeric_limits<double>::quiet_NaN()}) {
+        check(throwsInvalid([&] { (void)vdsp::biquad::lowpass(signal, cutoff, v, Q, 64); }),
+              "invalid sample rate throws");
+        check(throwsInvalid([&] { (void)vdsp::biquad::lowpass(signal, cutoff, sf, v, 64); }),
+              "invalid Q throws");
+    }
     const double inf = std::numeric_limits<double>::infinity();
     for (double gain : {std::nextafter(200.0, inf), std::nextafter(-200.0, -inf),
                         std::nan(""), inf, -inf}) {
@@ -643,7 +727,7 @@ void testThreadSafety() {
                     auto out = vdsp::biquad::lowpass(toBuffer(jobs[t].signal),
                                                      toBuffer(jobs[t].cutoff), sf, Q, chunk);
                     const double rel = relativeRms(jobs[t].expected, toVector(out));
-                    if (!(rel < 1e-5)) ++failures;
+                    if (!(rel < 1e-6)) ++failures;
                 }
             } catch (const std::exception &e) {
                 std::printf("THREAD FAILURE: %s\n", e.what());
@@ -776,6 +860,7 @@ int testGpu() {
     for (auto backend : {Backend::Metal, Backend::Cuda, Backend::OpenCL}) {
         if (!vdsp::backend_enabled(backend)) continue;
         ++tested;
+        testNumerical<float>(backend, 1e-4);
         testInputAliases<float>(backend);
         testRbj<float>(backend, 1e-4);
         for (int n : {1, 17, 4099}) {
@@ -819,6 +904,7 @@ int testGpu() {
             }
         }
         auto xd = Buffer<double>(8, 0.1), cd = Buffer<double>(8, 1000.0);
+        xd.copy_to_device(backend);
         checkInvalid([&] { (void)vdsp::biquad::lowpass(xd, cd, sf, Q, 4, backend); },
                      "double GPU rejects implicit CPU fallback");
     }
@@ -847,7 +933,10 @@ int main(int argc, char **argv) {
         run("RBJ overloads", testOverloads);
         run("RBJ magnitude", testFrequencyResponse);
         run("RBJ stress", testStress);
-
+        run("SciPy and packed resets", [&] {
+            testNumerical<double>(Backend::Cpu, 1e-12);
+            testNumerical<float>(Backend::Cpu, 1e-6);
+        });
         run("f64 constant cutoff", [&] { testConstantCutoff<double>(sf, 1e-12, "f64"); });
         run("f64 chunk size invariance", [&] { testChunkSizeInvariance<double>(sf, 1e-12, "f64"); });
         run("f64 cutoff sweep", [&] { testSweepCutoff<double>(sf, 1e-12, "f64"); });
@@ -857,7 +946,7 @@ int main(int argc, char **argv) {
         run("f64 in place", [&] { testInPlace<double>(sf, "f64"); });
         run("f64 chunk tails", [&] { testChunkTails<double>(sf, 1e-12); });
         run("f64 dc gain", [&] { testDcGain<double>(sf, "f64"); });
-        run("f64 degenerate shapes", [&] { testDegenerateShapes<double>(sf, "f64"); });
+        run("f64 degenerate shapes", [&] { testDegenerateShapes<double>(sf, 1e-12, "f64"); });
 
         run("f32 constant cutoff", [&] { testConstantCutoff<float>(sf, 1e-6, "f32"); });
         run("f32 chunk size invariance", [&] { testChunkSizeInvariance<float>(sf, 1e-6, "f32"); });
@@ -868,7 +957,7 @@ int main(int argc, char **argv) {
         run("f32 in place", [&] { testInPlace<float>(sf, "f32"); });
         run("f32 chunk tails", [&] { testChunkTails<float>(sf, 1e-6); });
         run("f32 dc gain", [&] { testDcGain<float>(sf, "f32"); });
-        run("f32 degenerate shapes", [&] { testDegenerateShapes<float>(sf, "f32"); });
+        run("f32 degenerate shapes", [&] { testDegenerateShapes<float>(sf, 1e-6, "f32"); });
 
         run("f64 cutoff limits", [] { testCutoffLimits<double>(1e-12); });
         run("f32 cutoff limits", [] { testCutoffLimits<float>(1e-6); });

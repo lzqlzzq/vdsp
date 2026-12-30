@@ -109,12 +109,29 @@ sentences, one action per procedural step, and consistent terminology.
    handlers or invoking Halide's abort handler. Extend single-output invocation
    only when an operator produces multiple device outputs.
 7. **Deliver tests, examples, docs, and benchmarks.** Update all callers,
-   runnable examples, `test/consumer/`, and documentation under `docs/`. Verify
-   numerical accuracy against an independent `double`-precision reference
-   (sharing zero production table or fast-indexing code) or a mathematical
-   invariant. Add public and stage benchmarks when performance is a requirement.
+   runnable examples, `test/consumer/`, and documentation under `docs/`. Follow
+   the [numerical reference rules](#numerical-references) for accuracy tests.
+   Add public and stage benchmarks when performance is a requirement.
    Compare resampling and comparable DSP operators against SoX (`libsoxr`) for
    both numerical precision and execution speed.
+
+## Numerical References
+
+- Compare operator outputs with SciPy or NumPy in at least `float64` precision.
+  Cover typical inputs and numerical edge cases. Match the documented units,
+  normalization, padding, state resets, and chunk and sequence boundaries.
+- Prefer an equivalent library function. If it cannot match the contract or
+  meet the required precision, compose independent SciPy or NumPy operations.
+  Document the reason for this choice.
+  Keep production code, tables, and indexing helpers out of the reference.
+  Use mathematical invariants and independent C++ tests for additional coverage.
+- Check ill-conditioned cases with a second method or higher precision before
+  changing expected values. Keep the declared error metric and threshold.
+  Never derive expected values from the implementation under test.
+- Store reproducible inputs and expected outputs with the tests. Include the
+  generator, pinned library versions, and regeneration command for saved data.
+  See the [reference generator](test/numerical.py). MATLAB results can provide
+  an additional cross-check when available.
 
 ## Verification and Reporting
 
@@ -122,7 +139,7 @@ Run local builds, tests, static cross-target audits, and isolated package
 checks before opening a pull request:
 
 ```sh
-cmake --preset linux-x64-release -DVDSP_GPU_BACKENDS=
+cmake --preset linux-x64-release -UCMAKE_SYSTEM_NAME -DCMAKE_CXX_SCAN_FOR_MODULES=OFF -DVDSP_GPU_BACKENDS=
 cmake --build --preset linux-x64-release -j
 ctest --test-dir build/linux-x64-release --output-on-failure
 
@@ -136,7 +153,7 @@ python3 .agents/skills/vdsp-operator-workflow/scripts/audit_operator.py \
 
 | Change category | Required verification evidence |
 |---|---|
-| Numerical behavior | Verify against the independent reference in Debug and Release (AOT and JIT). Run an extended precision matrix covering `float`, ill-conditioned parameter regimes, or new topologies. Compare accuracy against SoX (`libsoxr`) where applicable. |
+| Numerical behavior | Verify against the [numerical references](#numerical-references) in Debug and Release (AOT and JIT). Run an extended precision matrix covering `float`, ill-conditioned parameter regimes, or new topologies. Compare accuracy against SoX (`libsoxr`) where applicable. |
 | Algorithm or schedule | Pass correctness and `-check_unsafe_promises` tests, pass `audit_operator.py` across CPU and GPU targets, and compare interleaved Release benchmarks (1 thread and multi-thread) before and after the change, including speed and accuracy against SoX (`libsoxr`) where applicable. |
 | Backend, runtime, or ownership | Exercise AOT and JIT in Debug and Release on CPU and real supported GPUs. Verify dirty flags, buffer lifetime, in-place aliasing, synchronization, concurrent error recovery, multi-target ISA fallback parity, and JIT cache isolation. |
 | Build or package exports | Build affected preset combinations, install AOT into a fresh `/tmp` prefix, and compile and run [test/consumer/](test/consumer/) with strict warnings and without Halide/LLVM compiler paths. Verify zero unprefixed `halide_*` exports and zero embedded workspace paths. |
@@ -152,10 +169,11 @@ Include these details in every verification and benchmark report:
 - **Measurement metadata:** State the CPU/GPU model, target ISA, input signal
   distribution and parameter range, timing boundary (public API call versus
   stage kernel), thread count, and error tolerance.
-- **External reference metadata:** Record the `libsoxr` version, quality recipe,
-  engine, control granularity, and thread count in comparative reports, or state
-  explicitly when `libsoxr` provides no equivalent operator API and specify the
-  serial reference implementation used instead.
+- **External reference metadata:** Record the SciPy or NumPy versions, functions,
+  dtypes, parameters, and measured errors. For `libsoxr` comparisons, record
+  the version, quality recipe, engine, control granularity, and thread count.
+  If `libsoxr` has no equivalent operator API, state this limitation and
+  identify the reference implementation.
 
 ## Git, Branching, and Pull Request Workflow
 
