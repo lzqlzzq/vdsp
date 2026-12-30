@@ -32,9 +32,11 @@ jobs:
         include:
           - platform: linux-x64
             runner: ubuntu-24.04
+            parallel: 4
             gpu: ''
           - platform: osx-arm64
             runner: macos-26
+            parallel: 3
             gpu: metal
 
     defaults:
@@ -92,12 +94,17 @@ jobs:
           halide=$(git rev-parse HEAD:3rdparty/Halide)
           echo "cache=ccache-$PRESET-$llvm_version-$compiler-$halide" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache@v5
+      - name: Restore compiler cache
+        id: cache
+        uses: actions/cache/restore@v5
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ${{ steps.tools.outputs.cache }}-${{ github.sha }}
           restore-keys: |
             ${{ steps.tools.outputs.cache }}-
+
+      - name: Reset cache statistics
+        run: ccache --zero-stats
 
       - name: Verify numerical fixtures
         if: matrix.platform == 'linux-x64'
@@ -117,7 +124,14 @@ jobs:
 
       - name: Build
         id: build
-        run: cmake --build --preset "$PRESET" --parallel 2 2>&1 | tee build/reports/build.log
+        run: cmake --build --preset "$PRESET" --parallel ${{ matrix.parallel }} 2>&1 | tee build/reports/build.log
+
+      - name: Save compiler cache
+        if: success() && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
       - name: List all tests
         run: ctest --test-dir "build/$PRESET" --show-only=json-v1 > build/reports/tests.json
