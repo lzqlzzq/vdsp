@@ -344,7 +344,7 @@ PipelineGraph build_algorithm(const Target &target, const auto &in) {
     graph.chunkStateF = Func("chunkStateF");
     graph.chunkStateF(c) = Tuple(ac(graph.chunkState(c)[0]), ac(graph.chunkState(c)[1]));
 
-    // Widen the input sample before strict_float visits the recurrence (ADR 0003).
+    // Widen the input sample before strict_float visits the recurrence.
     // Leave rerunSample inlined so no extra buffer is allocated.
     Func rerunSample("rerunSample");
     rerunSample(n) = ac(x(n));

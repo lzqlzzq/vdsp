@@ -27,10 +27,6 @@ translation unit shared between AOT and JIT.
 - [Time-invariant IIR filters](operators/iir.md) (`vdsp::iir`)
 - [Interpolation and integer resampling](operators/interp.md) (`vdsp::interp`)
 
-## Architecture Decisions
-
-- [Checked baseline-ISA promise verification](adr/0003-checked-sse2-promise-verification.md)
-
 ## Project Guides
 
 - [Operator roadmap](roadmap.md) — planned extensions to existing operator

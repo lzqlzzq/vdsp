@@ -234,7 +234,7 @@ inline PipelineGraph build_algorithm(const PipelineInputs &in, Mode mode, bool v
     }
     if (!gpu) {
         if (lanes == 2) {
-            // ADR 0003: avoid hoisting unsafe_promise_clamped above a one-trip SSE2/NEON tail guard.
+            // Avoid hoisting unsafe_promise_clamped above a one-trip SSE2/NEON tail guard.
             const auto safe_sample = [&](Expr i) { return in.x(clamp(i, 0, n - 1)); };
             const auto safe_coeff = [&](Expr t, Expr power) -> Expr {
                 if (decimate) return in.weights(t + 1);
