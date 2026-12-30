@@ -7,6 +7,7 @@
 
 int main() {
     const int n = 10 * static_cast<int>(example::kSf);
+    const double gainDb = 6.0;
     const size_t chunk = 256;
     const auto xF = example::makeSignalF(n, 1);
     const auto cutF = example::makeCutoffF(n, 100.0, 5000.0);
@@ -18,25 +19,25 @@ int main() {
     auto xDb = example::toBuffer(xD);
     auto cutDb = example::toBuffer(cutD);
 
-    std::printf("CPU backend (double recursion)\n");
+    std::printf("CPU peaking EQ, %+.1f dB (double recursion)\n", gainDb);
 
-    const auto ref = vdsp::biquad::lowpass(xDb, cutDb, example::kSf, example::kQ, chunk);
+    const auto ref = vdsp::biquad::peaking(xDb, cutDb, example::kSf, example::kQ, gainDb, chunk);
     const auto refV = example::toVectorD(ref);
     const double tRef = example::timeBestMs(20, [&]() {
-        const auto out = vdsp::biquad::lowpass(xDb, cutDb, example::kSf, example::kQ, chunk);
+        const auto out = vdsp::biquad::peaking(xDb, cutDb, example::kSf, example::kQ, gainDb, chunk);
         (void)out;
     });
 
     const double tF32 = example::timeBestMs(20, [&]() {
-        const auto out = vdsp::biquad::lowpass(xFb, cutFb, example::kSf, example::kQ, chunk);
+        const auto out = vdsp::biquad::peaking(xFb, cutFb, example::kSf, example::kQ, gainDb, chunk);
         (void)out;
     });
-    const auto outF = vdsp::biquad::lowpass(xFb, cutFb, example::kSf, example::kQ, chunk);
+    const auto outF = vdsp::biquad::peaking(xFb, cutFb, example::kSf, example::kQ, gainDb, chunk);
     const auto outFV = example::toVectorD(outF);
 
     auto inPlace = example::toBuffer(xF);
     const auto *origPtr = inPlace.data();
-    vdsp::biquad::lowpass_(inPlace, cutFb, example::kSf, example::kQ, chunk);
+    vdsp::biquad::peaking_(inPlace, cutFb, example::kSf, example::kQ, gainDb, chunk);
     if (inPlace.data() != origPtr) {
         std::printf("in-place failed\n");
         return 1;

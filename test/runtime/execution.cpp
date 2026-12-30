@@ -158,7 +158,7 @@ int main() {
                     auto fn = vdsp::kernels::biquad_direct<float>(vdsp::Backend::Cpu);
                     scope.enqueue("biquad", wrongOutput, fn, x, scope.metadata(cut),
                                   scope.metadata(start), scope.metadata(len), scope.metadata(reset),
-                                  48000.0, 0.707, 4, divider.magic, divider.shift, 2, 0);
+                                  48000.0, 0.707, 4, divider.magic, divider.shift, 2, 0, 0.0);
                 } catch (const std::runtime_error &error) {
                     const std::string message = error.what();
                     caught = message.find("vdsp::biquad:") != std::string::npos &&

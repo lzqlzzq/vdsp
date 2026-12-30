@@ -5,6 +5,7 @@
 #include "vdsp/biquad.hpp"
 #include "core/runtime/halide_ir.hpp"
 
+#include <algorithm>
 #include <numbers>
 #include <type_traits>
 #include <vector>
@@ -64,11 +65,13 @@ struct PipelineGraph {
     Func subchunkCoefF;       // subchunkCoef rounded to AccT (device-facing)
     Func splitTerminalState;  // terminal state of the last subchunk of a split chunk (AccT)
     Func splitOut;            // one output row per split chunk
+    Func merged;              // CPU varlen row merge (chunk-major sample order)
 
     Var n, c, j, p, k, ls{"ls"};
     Expr numSamples;
     Expr chunkSizeE;
     Expr numChunks;
+    Expr controlChunks;
     Expr splitChunkCount;
     Expr subchunkCount;
 };
@@ -95,7 +98,7 @@ PipelineGraph build_algorithm(const Target &target, const auto &in) {
     }
     const Expr sf = in.sf, Q = in.Q, chunkSize = in.chunkSize;
     const Expr chunkMagic = in.chunkMagic, chunkShift = in.chunkShift, numChunks = in.numChunks;
-    const Expr biquadType = in.biquadType;
+    const Expr biquadType = in.biquadType, gainDb = in.gainDb;
 
     auto ac = [&](const Expr &e) { return cast<AccT>(e); };
     auto acc_constant = [&](double v) { return cast<AccT>(f64(v)); };
@@ -117,6 +120,16 @@ PipelineGraph build_algorithm(const Target &target, const auto &in) {
     graph.numSamples = N;
     graph.chunkSizeE = chunkSize;
     graph.numChunks = numChunks;
+    graph.controlChunks = numChunks;
+    Expr controlIndex = c;
+    const Expr controlSamples = cutOff.dim(0).extent();
+    if constexpr (!Gather) {
+        // The host can supply one representative chunk for a constant, full-chunk wave.
+        // Reuse the original ordered reduction so the coefficient rounding stays unchanged.
+        const Expr shared = controlSamples < N;
+        graph.controlChunks = select(shared, 1, numChunks);
+        controlIndex = unsafe_promise_clamped(select(shared, 0, c), 0, graph.controlChunks - 1);
+    }
     graph.splitChunkCount = splitChunkCount;
     graph.subchunkCount = subchunkCount;
 
@@ -132,12 +145,12 @@ PipelineGraph build_algorithm(const Target &target, const auto &in) {
         const Var ls = graph.ls, tile("tile");
         const int lanes = target.natural_vector_size(Float(64));
         const Expr base = start + tile * logTile;
-        const Expr center = cast<double>(cutOff(unsafe_promise_clamped(base, 0, N - 1)));
+        const Expr center = cast<double>(cutOff(unsafe_promise_clamped(base, 0, controlSamples - 1)));
         const Expr mask = Expr(uint64_t{0x000fffffffffffff});
         const Expr one = Expr(uint64_t{0x3ff0000000000000});
         Expr product = f64(1.0), exponent = Expr(uint64_t{0}), same = cast<bool>(true);
         for (int i = 0; i < logTile; i += lanes) {
-            const Expr n = unsafe_promise_clamped(base + i + ls, 0, N - 1);
+            const Expr n = unsafe_promise_clamped(base + i + ls, 0, controlSamples - 1);
             const Expr x = cast<double>(cutOff(n));
             const Expr raw = reinterpret<uint64_t>(select(x < f64(1e-30), f64(1e-30), x));
             product *= reinterpret<double>((raw & mask) | one);
@@ -157,7 +170,7 @@ PipelineGraph build_algorithm(const Target &target, const auto &in) {
         }
         const Expr tE = cast<int32_t>(tExponent) - logTile * 1023;
         const Expr tAnchor =
-            cast<double>(cutOff(unsafe_promise_clamped(start + tile * logTile, 0, N - 1)));
+            cast<double>(cutOff(unsafe_promise_clamped(start + tile * logTile, 0, controlSamples - 1)));
         tileLog(tile, block) = fast_log_f64(select(tSame, tAnchor, tProduct), select(tSame, 0, tE));
         RDom r(0, logTile, 0, chunkSize / logTile);
         r.where(r.y < length / logTile);
@@ -171,7 +184,8 @@ PipelineGraph build_algorithm(const Target &target, const auto &in) {
         // samples individually, including one-sample chunks and subchunks.
         RDom tail(0, logTile - 1);
         tail.where(tail < length % logTile);
-        const Expr i = unsafe_promise_clamped(start + (length / logTile) * logTile + tail, 0, N - 1);
+        const Expr i =
+            unsafe_promise_clamped(start + (length / logTile) * logTile + tail, 0, controlSamples - 1);
         f(block) = strict_float(f(block) + fast_log_f64(cast<double>(cutOff(i))));
     };
     accumulate_log(graph.meanLog, graph.logLanes, graph.tileLog, c, startE, lenE);
@@ -184,17 +198,35 @@ PipelineGraph build_algorithm(const Target &target, const auto &in) {
         const Expr cw = cos(w0);
         const Expr sw = sin(w0);
         const Expr alpha = sw / (f64(2.0) * Q);
-        const Expr a0 = f64(1.0) + alpha;
-        const Expr lowpass = biquadType == static_cast<int32_t>(vdsp::biquad::Type::LowPass);
-        const Expr cb0 =
-            select(lowpass, (f64(1.0) - cw) / f64(2.0) / a0, (f64(1.0) + cw) / f64(2.0) / a0);
-        const Expr cb1 = select(lowpass, (f64(1.0) - cw) / a0, -(f64(1.0) + cw) / a0);
-        const Expr ca1 = (-f64(2.0) * cw) / a0;
-        const Expr ca2 = (f64(1.0) - alpha) / a0;
-        return Tuple(cb0, cb1, cb0, ca1, ca2);
+        using Filter = vdsp::biquad::Type;
+        auto is = [&](Filter type) { return biquadType == static_cast<int32_t>(type); };
+        const Expr one = f64(1.0), two = f64(2.0);
+        const Expr A = select(gainDb == f64(0.0), one, pow(f64(10.0), gainDb / f64(40.0)));
+        const Expr beta = two * sqrt(A) * alpha;
+        const Expr plus = A + one, minus = A - one;
+        const Expr lp = one - cw, hp = one + cw;
+        const Expr a0 = one + alpha, a1 = -two * cw, a2 = one - alpha;
+
+        // Select the six RBJ coefficients before normalization. Shelves exchange
+        // the numerator and denominator terms and scale the numerator by A.
+        const Expr low = plus - minus * cw, low1 = two * (minus - plus * cw);
+        const Expr high = plus + minus * cw, high1 = -two * (minus + plus * cw);
+        const Tuple coeffs = select(
+            is(Filter::LowPass), Tuple(lp / two, lp, lp / two, a0, a1, a2),
+            is(Filter::HighPass), Tuple(hp / two, -hp, hp / two, a0, a1, a2),
+            is(Filter::BandPass), Tuple(alpha, f64(0.0), -alpha, a0, a1, a2),
+            is(Filter::Notch), Tuple(one, a1, one, a0, a1, a2),
+            is(Filter::AllPass), Tuple(a2, a1, a0, a0, a1, a2),
+            is(Filter::Peaking), Tuple(one + alpha * A, a1, one - alpha * A,
+                                       one + alpha / A, a1, one - alpha / A),
+            is(Filter::LowShelf), Tuple(A * (low + beta), A * low1, A * (low - beta),
+                                        high + beta, high1, high - beta),
+            Tuple(A * (high + beta), A * high1, A * (high - beta), low + beta, low1, low - beta));
+        return Tuple(coeffs[0] / coeffs[3], coeffs[1] / coeffs[3], coeffs[2] / coeffs[3],
+                     coeffs[4] / coeffs[3], coeffs[5] / coeffs[3]);
     };
     graph.coef = Func("coef");  // (b0, b1, b2, a1, a2)
-    graph.coef(c) = design_coeffs(graph.meanLog(c), lenE);
+    graph.coef(c) = design_coeffs(graph.meanLog(controlIndex), lenE);
 
     auto b0 = [&](const Expr &chunk) { return graph.coef(chunk)[0]; };
     auto b1 = [&](const Expr &chunk) { return graph.coef(chunk)[1]; };
@@ -330,7 +362,8 @@ PipelineGraph build_algorithm(const Target &target, const auto &in) {
         auto step = [&](Expr pos, Expr d1, Expr d2) {
             const Expr sample = chunkStart(chunk) + pos;
             const Expr xx = rerunSample(unsafe_promise_clamped(select(sample < N, sample, N - 1), 0, N - 1));
-            Expr b = cb0(chunk), bOne = cb1(chunk), aOne = ca1(chunk), aTwo = ca2(chunk);
+            Expr b = cb0(chunk), bOne = cb1(chunk), bTwo = cb2(chunk);
+            Expr aOne = ca1(chunk), aTwo = ca2(chunk);
             if (split) {
                 const Expr id =
                     unsafe_promise_clamped(sampleToSubchunk(pos, block), 0, subchunkCount - 1);
@@ -339,12 +372,13 @@ PipelineGraph build_algorithm(const Target &target, const auto &in) {
                 d2 = select(reset, acc_constant(0.0), d2);
                 b = pb0(id);
                 bOne = pb1(id);
+                bTwo = pb2(id);
                 aOne = pa1(id);
                 aTwo = pa2(id);
             }
             const Expr value = strict_fp(b * xx + d1);
             return Tuple(value, strict_fp(bOne * xx - aOne * value + d2),
-                         strict_fp(b * xx - aTwo * value));
+                         strict_fp(bTwo * xx - aTwo * value));
         };
         // Keep several consecutive state transitions in registers. This
         // amortizes the strided stores of the two state slots across samples.
@@ -364,7 +398,7 @@ PipelineGraph build_algorithm(const Target &target, const auto &in) {
             values.insert(values.end(), {d1, d2});
             y(scatter(locations), block) = gather(values);
         };
-        if (split) {
+        if (split && target.has_gpu_feature()) {
             run_group(0, first, 1);
         } else {
             run_group(0, first / 4, 4);
@@ -379,6 +413,16 @@ PipelineGraph build_algorithm(const Target &target, const auto &in) {
     if constexpr (Varlen) {
         graph.splitOut = Func("splitOut");
         rerun(graph.splitOut, k, unsafe_promise_clamped(splitChunkId(k), 0, numChunks - 1), true);
+        if (!target.has_gpu_feature()) {
+            // Merge normal and split output rows once in chunk-major order so the
+            // final gather becomes a contiguous copy instead of per-sample row lookup.
+            graph.merged = Func("merged");
+            const Expr splitRow = chunkToSplitRow(c);
+            const Expr row =
+                unsafe_promise_clamped(select(splitRow == -1, 0, splitRow), 0, splitChunkCount - 1);
+            graph.merged(j, c) =
+                select(splitRow >= 0, graph.splitOut(j, row), graph.yc(j, c));
+        }
     }
 
     // Keep the recurrence in AccT through the last sample. In-place calls
@@ -389,10 +433,14 @@ PipelineGraph build_algorithm(const Target &target, const auto &in) {
         const Expr offset = unsafe_promise_clamped(n - idx * chunkSize, 0, chunkSize - 1);
         Expr value = graph.yc(offset, idx);
         if constexpr (Varlen) {
-            const Expr splitRow = chunkToSplitRow(idx);
-            const Expr row =
-                unsafe_promise_clamped(select(splitRow == -1, 0, splitRow), 0, splitChunkCount - 1);
-            value = select(splitRow >= 0, graph.splitOut(offset, row), value);
+            if (!target.has_gpu_feature()) {
+                value = graph.merged(offset, idx);
+            } else {
+                const Expr splitRow = chunkToSplitRow(idx);
+                const Expr row =
+                    unsafe_promise_clamped(select(splitRow == -1, 0, splitRow), 0, splitChunkCount - 1);
+                value = select(splitRow >= 0, graph.splitOut(offset, row), value);
+            }
         }
         graph.out = Func("out");
         graph.out(n) = cast<T>(value);
@@ -420,7 +468,7 @@ template<bool Varlen> void schedule_host(PipelineGraph &g, const Target &target)
         f.update(0).parallel(block, 64, guard);
         f.update(1).parallel(block, 64, guard);
     };
-    logs(g.meanLog, g.logLanes, g.tileLog, g.c, g.numChunks);
+    logs(g.meanLog, g.logLanes, g.tileLog, g.c, g.controlChunks);
     g.chunkM.compute_root().bound(g.c, 0, g.numChunks).parallel(g.c, 64, guard);
     g.chunkM.update().vectorize(g.c, lanes, guard).parallel(g.c, 64 / lanes, guard);
     g.coef.compute_root().bound(g.c, 0, g.numChunks).parallel(g.c, 64, guard);
@@ -437,10 +485,26 @@ void schedule_cpu(PipelineGraph &g, const Target &target) {
     constexpr auto guard = TailStrategy::GuardWithIf;
     const int lanes = target.natural_vector_size(Float(64));
     const int outLanes = target.natural_vector_size(Halide::type_of<T>());
+    // Use smaller tasks for long chunks to limit the L2 working set.
+    // Keep 64-chunk tasks outside this range.
+    constexpr int denseMinChunkSize = 1024;
+    constexpr int denseMinChunks = 512;
+    constexpr int denseMaxChunks = 8192;
+    constexpr int denseChunksPerTask = 8;
+    const Expr denseTask = g.chunkSizeE >= denseMinChunkSize && g.numChunks >= denseMinChunks &&
+                           g.numChunks <= denseMaxChunks;
     g.chunkQ.compute_root().bound(g.c, 0, g.numChunks).parallel(g.c, 64, guard);
-    // The outer loop counts vectors. Keep 64 chunks per task, including
-    // the 256-chunk case where four threads can work independently.
-    g.chunkQ.update().vectorize(g.c, lanes, guard).parallel(g.c, 64 / lanes, guard);
+    // The outer loop counts vectors. Use at least one vector per task on wide targets.
+    const int qLanes = 2 * lanes;
+    Stage chunkQUpdate = g.chunkQ.update();
+    chunkQUpdate.specialize(denseTask)
+        .vectorize(g.c, qLanes, guard)
+        .parallel(g.c, std::max(1, denseChunksPerTask / qLanes), guard);
+    // Avoid a guarded double-width vector when there are too few independent chunks.
+    chunkQUpdate.specialize(g.numChunks >= qLanes)
+        .vectorize(g.c, qLanes, guard)
+        .parallel(g.c, 64 / qLanes, guard);
+    chunkQUpdate.vectorize(g.c, lanes, guard).parallel(g.c, 64 / lanes, guard);
 
     auto rerun = [&](Func y, Var block, Expr count, bool bulk) {
         y.compute_root().bound(block, 0, count).bound(g.j, 0, g.chunkSizeE);
@@ -456,6 +520,15 @@ void schedule_cpu(PipelineGraph &g, const Target &target) {
         g.splitTerminalState.compute_root().bound(g.k, 0, g.splitChunkCount).parallel(g.k, 64, guard);
         g.splitTerminalState.update().parallel(g.k, 64, guard);
         rerun(g.splitOut, g.k, g.splitChunkCount, false);
+        if (g.merged.defined()) {
+            g.merged.compute_root()
+                .bound(g.j, 0, g.chunkSizeE)
+                .bound(g.c, 0, g.numChunks)
+                .parallel(g.c, 64, guard);
+            g.merged.specialize(g.chunkSizeE >= outLanes)
+                .vectorize(g.j, outLanes, TailStrategy::ShiftInwards)
+                .always_partition(g.j);
+        }
     }
     if constexpr (Gather) {
         Var no("no"), ni("ni");
@@ -516,7 +589,7 @@ BiquadStageGraph build_biquad_stage_graph(const Target &target) {
         ImageParam x{Float(64), 1, "x"}, cutOff{Float(64), 1, "cutOff"};
         ImageParam chunkStart{Int(32), 1, "chunkStart"}, chunkLen{Int(32), 1, "chunkLen"};
         ImageParam chunkReset{UInt(8), 1, "chunkReset"};
-        Param<double> sf{"sf"}, Q{"Q"};
+        Param<double> sf{"sf"}, Q{"Q"}, gainDb{"gainDb"};
         Param<int32_t> chunkSize{"chunkSize"};
         Param<uint32_t> chunkMagic{"chunkMagic"};
         Param<int32_t> chunkShift{"chunkShift"}, numChunks{"numChunks"}, biquadType{"biquadType"};
@@ -524,7 +597,7 @@ BiquadStageGraph build_biquad_stage_graph(const Target &target) {
     auto g = build_pipeline<double, double, false, true>(target, in);
     return {g.meanLog, g.coef, g.chunkQ, g.chunkM, g.chunkState, g.yc, g.out,
             {in.x, in.cutOff, in.chunkStart, in.chunkLen, in.chunkReset, in.sf, in.Q,
-             in.chunkSize, in.chunkMagic, in.chunkShift, in.numChunks, in.biquadType}};
+             in.chunkSize, in.chunkMagic, in.chunkShift, in.numChunks, in.biquadType, in.gainDb}};
 }
 
 }  // namespace vdsp::halide_ir::biquad
@@ -549,6 +622,7 @@ public:
     Input<int32_t> chunkSize{"chunkSize"};
     Input<uint32_t> chunkMagic{"chunkMagic"};
     Input<int32_t> chunkShift{"chunkShift"}, numChunks{"numChunks"}, biquadType{"biquadType"};
+    Input<double> gainDb{"gainDb"};
     Output<Buffer<>> output{"output"};
 
     void configure() {
@@ -578,6 +652,7 @@ public:
                 Input<int32_t> &chunkSize;
                 Input<uint32_t> &chunkMagic;
                 Input<int32_t> &chunkShift, &numChunks, &biquadType;
+                Input<double> &gainDb;
                 Input<Buffer<int32_t>> &chunkToSplitRow, &subchunkStart, &subchunkLen, &splitChunkId,
                     &splitLastSubchunk, &sampleToSubchunk;
                 Input<int32_t> &splitChunkCount, &subchunkCount;
@@ -593,6 +668,7 @@ public:
                  chunkShift,
                  numChunks,
                  biquadType,
+                 gainDb,
                  *chunkToSplitRowInput,
                  *subchunkStartInput,
                  *subchunkLenInput,

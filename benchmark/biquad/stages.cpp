@@ -20,6 +20,8 @@ namespace {
 using benchmark::Clock;
 using benchmark::elapsedMs;
 
+constexpr auto kType = vdsp::biquad::Type::Peaking;
+constexpr double kGainDb = 6.0;
 constexpr double kSf = 48000.0;
 constexpr size_t kNumSamples = static_cast<size_t>(kSf) * 60;  // 60 s mono
 
@@ -86,7 +88,7 @@ int main() {
         auto call = [&]() {
             const int status = variant(bx, bc, start, len, reset, kSf, 1.0 / std::sqrt(2.0),
                                        chunkSize, divider.magic, divider.shift, numChunks,
-                                       static_cast<int32_t>(vdsp::biquad::Type::LowPass), out);
+                                       static_cast<int32_t>(kType), kGainDb, out);
             if (status != 0) throw std::runtime_error("biquad stage execution failed");
         };
         call();
@@ -96,8 +98,8 @@ int main() {
         return elapsedMs(a, b) / reps;
     };
 
-    std::printf("60 s mono @ 48 kHz, cutoff sweep 20 Hz -> 2 kHz, Q = 0.707, "
-                "mean of %d runs, differences of cumulative variants\n\n", reps);
+    std::printf("Peaking %+.1f dB, 60 s mono @ 48 kHz, cutoff sweep 20 Hz -> 2 kHz, Q = 0.707, "
+                "mean of %d runs, differences of cumulative variants\n\n", kGainDb, reps);
     std::printf("%8s %8s %8s %8s %8s %8s %8s %8s | %8s %8s %8s\n", "chunk", "meanLog", "coef", "stage1",
                 "scan", "stage3", "gather", "sum", "stagesum", "library", "valid.");
     for (size_t chunkSizeRequest : {size_t(128), size_t(256), size_t(1024), size_t(4096)}) {
@@ -141,7 +143,8 @@ int main() {
                                 times.rerun + times.gather;
 
         auto library_call = [&]() {
-            auto y = vdsp::biquad::lowpass(vx, vc, kSf, 1.0 / std::sqrt(2.0), chunkSizeRequest);
+            auto y = vdsp::biquad::filter(vx, vc, kSf, 1.0 / std::sqrt(2.0), chunkSizeRequest,
+                                          kType, kGainDb);
             return y.size();
         };
         library_call();

@@ -49,6 +49,15 @@ int main() {
         if (x[i] != y[i]) return 1;
     }
 
+    auto eq = vdsp::biquad::peaking(x, cut, 48000, 0.707, 6.0, 8);
+    auto inplace = vdsp::biquad::filter(x, cut, 48000, 0.707, 8, vdsp::biquad::Type::LowShelf,
+                                        vdsp::Backend::Cpu);
+    vdsp::biquad::filter_(inplace, cut, 48000, 0.707, 8, vdsp::biquad::Type::Peaking, 6.0,
+                          vdsp::Backend::Cpu);
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        if (!std::isfinite(eq[i]) || !(std::abs(eq[i] - inplace[i]) < 1e-12)) return 1;
+    }
+
     auto rate = vdsp::interp::sinc(x, 1.0, 9);
     if (vdsp::interp::calc_output_length(19, 2.0) != 38 ||
         vdsp::interp::calc_input_length(20, 2.0) != 10) return 1;

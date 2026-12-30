@@ -137,6 +137,26 @@ int main(int argc, char **argv) {
             std::printf("%8zu %12.1f %12.1f %11.1fx\n", chunk, msd, msf, serialMs / msd);
         }
 
+        std::printf("\nRBJ allocating, L=1024, mean of 10 calls [ms]\n");
+        auto measureFilter = [&](const char *name, vdsp::biquad::Type type, double gainDb) {
+            auto measure = [&](const auto &signal, const auto &cut) {
+                const auto begin = Clock::now();
+                for (int i = 0; i < 10; ++i)
+                    (void)vdsp::biquad::filter(signal, cut, sf, Q, 1024, type, gainDb);
+                return elapsedMs(begin, Clock::now()) / 10;
+            };
+            const auto f64 = measure(bx, bc);
+            const auto f32 = measure(bxf, bcf);
+            std::printf("%10s %+4.0f dB   f64 %7.2f   f32 %7.2f\n", name, gainDb, f64, f32);
+        };
+        using vdsp::biquad::Type;
+        measureFilter("BandPass", Type::BandPass, 0);
+        measureFilter("Notch", Type::Notch, 0);
+        measureFilter("AllPass", Type::AllPass, 0);
+        measureFilter("Peaking", Type::Peaking, 6);
+        measureFilter("LowShelf", Type::LowShelf, -6);
+        measureFilter("HighShelf", Type::HighShelf, 6);
+
         std::printf("\nin-place vs allocating, f64, 60 s mono\n");
         vdsp::Buffer<double> work(n);
         auto restore = [&]() {

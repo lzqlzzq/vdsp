@@ -16,20 +16,20 @@ int main() {
     vdsp::PackedBuffer<float> xb(signals);
     vdsp::PackedBuffer<float> cb(cutoffs);
 
-    std::printf("CPU varlen backend, %zu sequences, %zu samples, chunk %zu\n",
+    std::printf("CPU varlen bandpass, %zu sequences, %zu samples, chunk %zu\n",
                 xb.num_sequences(), xb.size(), chunk);
 
     const double tPacked = example::timeBestMs(10, [&]() {
-        const auto out = vdsp::biquad::lowpass(xb, cb, example::kSf, example::kQ, chunk);
+        const auto out = vdsp::biquad::bandpass(xb, cb, example::kSf, example::kQ, chunk);
         (void)out;
     });
-    auto packed = vdsp::biquad::lowpass(xb, cb, example::kSf, example::kQ, chunk);
+    auto packed = vdsp::biquad::bandpass(xb, cb, example::kSf, example::kQ, chunk);
 
     const auto sequences = std::move(packed).unpack(true);
     double maxDiff = 0.0;
     for (size_t s = 0; s < sequences.size(); ++s) {
         const auto solo =
-            vdsp::biquad::lowpass(signals[s], cutoffs[s], example::kSf, example::kQ, chunk);
+            vdsp::biquad::bandpass(signals[s], cutoffs[s], example::kSf, example::kQ, chunk);
         for (size_t i = 0; i < solo.size(); ++i) {
             maxDiff = std::max(maxDiff,
                                std::fabs(static_cast<double>(solo[i]) - static_cast<double>(sequences[s][i])));
