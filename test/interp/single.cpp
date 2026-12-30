@@ -1,6 +1,7 @@
 // Compare both kernels with direct double-precision Kaiser-sinc evaluation.
 #include "vdsp/interp.hpp"
 #include "../fixtures.hpp"
+#include "numerical.hpp"
 #include "core/utils/divider.hpp"
 #include "ops/interp/weights.hpp"
 

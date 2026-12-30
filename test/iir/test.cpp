@@ -1,4 +1,6 @@
 #include "reference.hpp"
+#include "../fixtures.hpp"
+#include "numerical.hpp"
 
 #include <array>
 #include <atomic>
@@ -240,7 +242,47 @@ struct Suite {
         }
     }
 
+    void scipy() {
+        using namespace numerical;
+        const auto single = input<T>(samples);
+        const PackedBuffer<T> packed(single, starts);
+        const PackedBuffer<T> ffPacked(single, {0, 6, 12});
+        auto refOf = [](const auto &arr) { return Samples(arr.begin(), arr.end()); };
+        auto runSos = [&](const auto &sos, const auto &expected) {
+            both(Sos, packed, refOf(expected), [&](auto &x) { return sosfilt(x, sos, backend); },
+                 [&](auto &x) -> auto & { return sosfilt_(x, sos, backend); });
+        };
+        runSos(sos_butter4, iir_sos_butter4);
+        runSos(sos_cheby6, iir_sos_cheby6);
+        runSos(sos_ellip6, iir_sos_ellip6);
+
+        auto runPhase = [&](const auto &sig, const auto &sos, Padding mode,
+                            std::optional<std::size_t> pad, const auto &expected) {
+            both(Phase, sig, refOf(expected),
+                 [&](auto &x) { return filtfilt(x, sos, mode, pad, backend); },
+                 [&](auto &x) -> auto & { return filtfilt_(x, sos, mode, pad, backend); });
+        };
+        runPhase(single, sos_butter4, Padding::Odd, std::nullopt, iir_filtfilt_odd);
+        runPhase(single, sos_butter2, Padding::Even, std::nullopt, iir_filtfilt_even);
+        runPhase(single, sos_butter4, Padding::Constant, 5, iir_filtfilt_const);
+        runPhase(single, sos_butter4, Padding::None, 0, iir_filtfilt_none);
+        runPhase(ffPacked, sos_butter2, Padding::Odd, 4, iir_filtfilt_packed_odd);
+        runPhase(ffPacked, sos_butter2, Padding::Constant, 4, iir_filtfilt_packed_const);
+        runPhase(packed, sos_butter2, Padding::None, 0, iir_filtfilt_packed_none);
+
+        both(Pre, packed, refOf(iir_preemphasis),
+             [&](auto &x) { return preemphasis(x, 0.97, backend); },
+             [&](auto &x) -> auto & { return preemphasis_(x, 0.97, backend); });
+        both(De, packed, refOf(iir_deemphasis),
+             [&](auto &x) { return deemphasis(x, 0.97, backend); },
+             [&](auto &x) -> auto & { return deemphasis_(x, 0.97, backend); });
+        both(Block, packed, refOf(iir_dc_blocker),
+             [&](auto &x) { return dc_blocker(x, 0.995, backend); },
+             [&](auto &x) -> auto & { return dc_blocker_(x, 0.995, backend); });
+    }
+
     void run() {
+        scipy();
         sections();
         dc_response();
         for (int n : {1, 2, 7, 8, 9, 1021, 2049, 4096, 4098})

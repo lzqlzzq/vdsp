@@ -1,4 +1,6 @@
 #include "vdsp/interp.hpp"
+#include "../fixtures.hpp"
+#include "numerical.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -183,7 +185,7 @@ template<typename T> bool same(T a, T b) {
 }
 
 template<typename T>
-double compare(Buffer<T> &y, const std::vector<double> &ref, Backend b) {
+double compare(Buffer<T> &y, std::span<const double> ref, Backend b) {
     download(y, b);
     check(y.size() == ref.size(), "reference output count");
     double peak = 0;
@@ -458,7 +460,101 @@ template<typename T> void spectrum(Backend b) {
     }
 }
 
+template<typename T> void scipy(Backend b) {
+    using namespace numerical;
+    auto single = input<T>(samples);
+    const auto rates = input<T>(ratios);
+    PackedBuffer<T> packed(single, starts);
+    const PackedBuffer<T> packedRates(rates, starts);
+    upload(single, b);
+    upload(packed, b);
+
+    auto checkSingle = [&](const auto &expected, auto allocate, auto into) {
+        auto y = allocate(single);
+        compare(y, expected, b);
+        Buffer<T> dst(expected.size(), T(0));
+        upload(dst, b);
+        const auto *storage = dst.storage();
+        check(&into(dst) == &dst && dst.storage() == storage, "SciPy single destination");
+        compare(dst, expected, b);
+    };
+    auto checkPacked = [&](const auto &expected, const std::vector<std::size_t> &outStarts,
+                           auto allocate, auto into) {
+        auto y = allocate(packed);
+        check(y.indices() == outStarts, "SciPy packed starts");
+        compare(y.buffer(), expected, b);
+        PackedBuffer<T> dst(Buffer<T>(expected.size(), T(0)), outStarts);
+        upload(dst, b);
+        const auto *storage = dst.buffer().storage();
+        check(&into(dst) == &dst && dst.buffer().storage() == storage, "SciPy packed destination");
+        compare(dst.buffer(), expected, b);
+    };
+
+    const auto [linFixedLen, linFixedStarts] =
+        calc_output_length(samples.size(), 1.25, starts);
+    check(linFixedLen == linear_packed_fixed.size(), "linear packed fixed length");
+    const auto [linVarLen, linVarStarts] = calc_output_length(packedRates);
+    check(linVarLen == linear_packed_var.size(), "linear packed var length");
+    const auto [decLen, decStarts] = calc_decimate_output_length(samples.size(), 3, starts);
+    check(decLen == decimate_packed.size(), "decimate packed length");
+    const auto [upLen, upStarts] = calc_upsample_output_length(samples.size(), 3, starts);
+    check(upLen == upsample_packed.size(), "upsample packed length");
+
+    checkSingle(linear_fixed,
+                [&](const auto &x) { return linear(x, 1.25, Padding::ReflectPad, b); },
+                [&](auto &d) -> auto & { return linear_into(d, single, 1.25, Padding::ReflectPad, b); });
+    checkSingle(linear_irrational,
+                [&](const auto &x) { return linear(x, std::sqrt(2.0), Padding::ClampPad, b); },
+                [&](auto &d) -> auto & { return linear_into(d, single, std::sqrt(2.0), Padding::ClampPad, b); });
+    checkSingle(linear_variable,
+                [&](const auto &x) { return linear(x, rates, Padding::ZeroPad, b); },
+                [&](auto &d) -> auto & { return linear_into(d, single, rates, Padding::ZeroPad, b); });
+    checkPacked(linear_packed_fixed, linFixedStarts,
+                [&](const auto &x) { return linear(x, 1.25, Padding::CircularPad, b); },
+                [&](auto &d) -> auto & { return linear_into(d, packed, 1.25, Padding::CircularPad, b); });
+    checkPacked(linear_packed_var, linVarStarts,
+                [&](const auto &x) { return linear(x, packedRates, Padding::ReflectPad, b); },
+                [&](auto &d) -> auto & { return linear_into(d, packed, packedRates, Padding::ReflectPad, b); });
+
+    checkSingle(cubic_fixed,
+                [&](const auto &x) { return cubic(x, 1.25, Padding::ReflectPad, b); },
+                [&](auto &d) -> auto & { return cubic_into(d, single, 1.25, Padding::ReflectPad, b); });
+    checkSingle(cubic_irrational,
+                [&](const auto &x) { return cubic(x, std::sqrt(2.0), Padding::ClampPad, b); },
+                [&](auto &d) -> auto & { return cubic_into(d, single, std::sqrt(2.0), Padding::ClampPad, b); });
+    checkSingle(cubic_variable,
+                [&](const auto &x) { return cubic(x, rates, Padding::ZeroPad, b); },
+                [&](auto &d) -> auto & { return cubic_into(d, single, rates, Padding::ZeroPad, b); });
+    checkPacked(cubic_packed_fixed, linFixedStarts,
+                [&](const auto &x) { return cubic(x, 1.25, Padding::CircularPad, b); },
+                [&](auto &d) -> auto & { return cubic_into(d, packed, 1.25, Padding::CircularPad, b); });
+    checkPacked(cubic_packed_var, linVarStarts,
+                [&](const auto &x) { return cubic(x, packedRates, Padding::ReflectPad, b); },
+                [&](auto &d) -> auto & { return cubic_into(d, packed, packedRates, Padding::ReflectPad, b); });
+
+    checkSingle(decimate_even,
+                [&](const auto &x) { return decimate(x, 3, 16, Padding::ReflectPad, b); },
+                [&](auto &d) -> auto & { return decimate_into(d, single, 3, 16, Padding::ReflectPad, b); });
+    checkSingle(decimate_odd,
+                [&](const auto &x) { return decimate(x, 3, 17, Padding::ZeroPad, b); },
+                [&](auto &d) -> auto & { return decimate_into(d, single, 3, 17, Padding::ZeroPad, b); });
+    checkPacked(decimate_packed, decStarts,
+                [&](const auto &x) { return decimate(x, 3, 16, Padding::CircularPad, b); },
+                [&](auto &d) -> auto & { return decimate_into(d, packed, 3, 16, Padding::CircularPad, b); });
+
+    checkSingle(upsample_even,
+                [&](const auto &x) { return upsample(x, 3, 16, Padding::ReflectPad, b); },
+                [&](auto &d) -> auto & { return upsample_into(d, single, 3, 16, Padding::ReflectPad, b); });
+    checkSingle(upsample_odd,
+                [&](const auto &x) { return upsample(x, 3, 17, Padding::ClampPad, b); },
+                [&](auto &d) -> auto & { return upsample_into(d, single, 3, 17, Padding::ClampPad, b); });
+    checkPacked(upsample_packed, upStarts,
+                [&](const auto &x) { return upsample(x, 3, 16, Padding::ZeroPad, b); },
+                [&](auto &d) -> auto & { return upsample_into(d, packed, 3, 16, Padding::ZeroPad, b); });
+}
+
 template<typename T> void run(Backend b) {
+    scipy<T>(b);
     accuracy<T>(b);
     invariants<T>(b);
     spectrum<T>(b);

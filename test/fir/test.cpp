@@ -1,5 +1,6 @@
 #include "reference.hpp"
 #include "../fixtures.hpp"
+#include "numerical.hpp"
 #include <vdsp/fir.hpp>
 #include <algorithm>
 #include <cmath>

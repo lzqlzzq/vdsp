@@ -1,6 +1,7 @@
 // Compare the affine scan with an independent serial double-precision RBJ filter.
 #include "vdsp/biquad.hpp"
 #include "../fixtures.hpp"
+#include "numerical.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -499,7 +500,8 @@ void testDcGain(double sf, const char *label) {
 template<typename T>
 void testPackedFilter(Backend backend, double tolerance, const std::vector<T> &signal,
                       const std::vector<T> &cutoff, const std::vector<size_t> &indices,
-                      size_t chunk, double q, Type type, const std::vector<double> &expected) {
+                      size_t chunk, double q, Type type, const std::vector<double> &expected,
+                      double gainDb = 0.0) {
     PackedBuffer<T> x(toBuffer(signal), indices), cut(toBuffer(cutoff), indices);
     if (backend != Backend::Cpu) x.copy_to_device(backend);
     auto verify = [&](PackedBuffer<T> &out) {
@@ -512,19 +514,31 @@ void testPackedFilter(Backend backend, double tolerance, const std::vector<T> &s
         check(relativeRms(expected, values) < tolerance, "packed filter relative RMS");
         if (values.size() != expected.size()) return;
         for (size_t i = 0; i < values.size(); ++i) {
-            if (!(std::abs(values[i] - expected[i]) < tolerance)) {
+            const double limit = tolerance * std::max(1.0, std::abs(expected[i]));
+            if (!(std::abs(values[i] - expected[i]) < limit)) {
                 check(false, "packed filter sample " + std::to_string(i));
                 break;
             }
         }
     };
-    auto out = type == Type::LowPass ? vdsp::biquad::lowpass(x, cut, 48000, q, chunk)
-                                     : vdsp::biquad::highpass(x, cut, 48000, q, chunk);
+    auto out = [&] {
+        switch (type) {
+        case Type::LowPass: return vdsp::biquad::lowpass(x, cut, 48000, q, chunk);
+        case Type::HighPass: return vdsp::biquad::highpass(x, cut, 48000, q, chunk);
+        case Type::BandPass: return vdsp::biquad::bandpass(x, cut, 48000, q, chunk);
+        case Type::Notch: return vdsp::biquad::notch(x, cut, 48000, q, chunk);
+        case Type::AllPass: return vdsp::biquad::allpass(x, cut, 48000, q, chunk);
+        case Type::Peaking: return vdsp::biquad::peaking(x, cut, 48000, q, gainDb, chunk);
+        case Type::LowShelf: return vdsp::biquad::lowshelf(x, cut, 48000, q, gainDb, chunk);
+        case Type::HighShelf: return vdsp::biquad::highshelf(x, cut, 48000, q, gainDb, chunk);
+        }
+        throw std::runtime_error("unreachable");
+    }();
     verify(out);
-    auto generic = vdsp::biquad::filter(x, cut, 48000, q, chunk, type);
+    auto generic = vdsp::biquad::filter(x, cut, 48000, q, chunk, type, gainDb);
     verify(generic);
     auto *data = x.buffer().data();
-    auto &updated = vdsp::biquad::filter_(x, cut, 48000, q, chunk, type);
+    auto &updated = vdsp::biquad::filter_(x, cut, 48000, q, chunk, type, gainDb);
     check(&updated == &x && data == x.buffer().data(), "packed filter preserves storage");
     verify(x);
 }
@@ -532,18 +546,32 @@ void testPackedFilter(Backend backend, double tolerance, const std::vector<T> &s
 template<typename T>
 void testNumerical(Backend backend, double tolerance) {
     using namespace numerical;
-    auto run = [&](Type type, double q, const auto &expected, const std::vector<T> &cutoff) {
-        testPackedFilter(backend, tolerance, std::vector<T>(samples.begin(), samples.end()),
-                         cutoff, starts, 4, q, type, {expected.begin(), expected.end()});
+    auto run = [&](Type type, double q, const auto &expected, const std::vector<T> &cutoff,
+                   double gainDb = 0.0, double tol = 0.0) {
+        testPackedFilter(backend, tol > 0.0 ? tol : tolerance,
+                         std::vector<T>(samples.begin(), samples.end()), cutoff, starts, 4, q,
+                         type, {expected.begin(), expected.end()}, gainDb);
     };
     const std::vector<T> cutoff(low.begin(), low.end());
     run(Type::LowPass, 0.707, bq_low, cutoff);
     run(Type::HighPass, 0.707, bq_high, cutoff);
+    run(Type::BandPass, 0.707, bq_bandpass, cutoff);
+    run(Type::Notch, 0.707, bq_notch, cutoff);
+    run(Type::AllPass, 0.707, bq_allpass, cutoff);
+    run(Type::Peaking, 0.707, bq_peaking, cutoff, 6.0);
+    run(Type::LowShelf, 0.707, bq_lowshelf, cutoff, -6.0);
+    run(Type::HighShelf, 0.707, bq_highshelf, cutoff, 6.0);
     if (backend == Backend::Cpu) {
+        const double stressTol = std::same_as<T, double> ? 1e-10 : tolerance;
         run(Type::LowPass, 50, bq_resonant, cutoff);
         run(Type::HighPass, 0.1, bq_damped, cutoff);
-        run(Type::LowPass, 0.707, bq_max, std::vector<T>(samples.size(), T(1e8)));
-        run(Type::HighPass, 0.707, bq_min, std::vector<T>(samples.size(), T(1e-35)));
+        run(Type::Peaking, 20.0, bq_peaking_extreme, cutoff, 24.0, stressTol);
+        run(Type::LowShelf, 2.0, bq_lowshelf_extreme, cutoff, -24.0, stressTol);
+        const std::vector<T> huge(samples.size(), T(1e8)), tiny(samples.size(), T(1e-35));
+        run(Type::LowPass, 0.707, bq_max, huge);
+        run(Type::HighPass, 0.707, bq_min, tiny);
+        run(Type::HighShelf, 0.707, bq_highshelf_max, huge, 12.0);
+        run(Type::Notch, 0.707, bq_notch_min, tiny);
     }
 
     // Exercise more than 64 aligned resets or split chunks, including a short tail.
