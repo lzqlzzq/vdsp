@@ -60,9 +60,9 @@ public:
         }
     }
 
-    template<typename T, typename Kernel, typename... Args>
+    template<typename T, typename U, typename Kernel, typename... Args>
     void enqueue(const char *op, Halide::Runtime::Buffer<T> &out, const Kernel &kernel,
-                 const Halide::Runtime::Buffer<T> &input, Args &&...args) {
+                 const Halide::Runtime::Buffer<U> &input, Args &&...args) {
         if (!work_) {
             Context context;
             runtime::enqueue_with_context(context, op, backend_, out, kernel, runtime::raw(input),

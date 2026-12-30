@@ -31,6 +31,30 @@ struct ErrorContext {
 };
 
 #if !VDSP_USE_JIT
+extern "C" decltype(halide_do_par_for) vdsp_rt_do_par_for;
+#endif
+
+// Run synchronous, non-throwing host tasks on the same pool as the AOT kernels.
+// JIT libraries do not link the prefixed AOT runtime.
+template<typename Task>
+void for_each_host_task(const char *op, int count, Task task) {
+    static_assert(noexcept(task(0)));
+#if VDSP_USE_JIT
+    (void)op;
+    for (int i = 0; i < count; ++i) task(i);
+#else
+    auto invoke = [](void *, int i, uint8_t *closure) {
+        (*reinterpret_cast<Task *>(closure))(i);
+        return 0;
+    };
+    ErrorContext error;
+    const int status =
+        vdsp_rt_do_par_for(&error, invoke, 0, count, reinterpret_cast<uint8_t *>(&task));
+    if (status) fail(op, Backend::Cpu, "host tasks", std::to_string(status) + ": " + error.description());
+#endif
+}
+
+#if !VDSP_USE_JIT
 // Enqueue one AOT kernel without synchronizing the device stream.
 template<typename T, typename Kernel, typename... Args>
 void enqueue_with_context(ErrorContext &error, const char *op, Backend backend,
