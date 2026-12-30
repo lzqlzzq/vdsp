@@ -1,5 +1,7 @@
 # vdsp
 
+[![CI](https://github.com/lzqlzzq/vdsp/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/lzqlzzq/vdsp/actions/workflows/ci.yml)
+
 `vdsp` is a portable C++20 DSP library built on Halide. Operators run on CPU
 (`float` and `double`) and GPU (`float` on Metal, CUDA, and OpenCL), supporting
 both single sequences (`vdsp::Buffer<T>`) and packed variable-length batches
@@ -52,24 +54,25 @@ are skipped in CTest (`exit 77`).
 
 ### Continuous Integration
 
-The [CI workflow](.github/workflows/ci.yml) runs AOT Release builds for pull
-requests to `main`. Select **Run workflow** to run Release, Debug, or both
-configurations (the default). Pushes do not trigger a separate run.
+The [CI workflow](.github/workflows/ci.yml) runs AOT Release builds on pushes
+to `main` and pull requests targeting `main`. Select **Run workflow** to run
+Release, Debug, or both configurations (the default).
 
 | Runner | Preset prefix | CTest labels |
 |---|---|---|
 | Ubuntu 24.04 x86-64 | `linux-x64` | `cpu` |
+| Ubuntu 24.04 arm64 | `linux-arm64` | `cpu` |
 | macOS 26 arm64 | `osx-arm64` | `cpu`, `gpu` (Metal) |
 
 CI checks the backend and module labels of every registered test. Each
-selected suite must run all its tests without skips. Linux also checks the
+selected suite must run all its tests without skips. Linux x86-64 also checks the
 saved SciPy and NumPy references with `uv run test/numerical.py --check`.
 Run `uv run test/numerical.py` to regenerate them. Download the
 `reports-<preset>` artifact for the build logs, CTest inventory, test logs,
 and JUnit reports.
 
 Use `-L` to select a backend. Add a second `-L` to select a module
-(`buffer`, `runtime`, `biquad`, `fir`, `interp`, or `pipeline`).
+(`buffer`, `runtime`, `biquad`, `fir`, `iir`, `interp`, or `pipeline`).
 
 ```sh
 ctest --test-dir build/linux-x64-release -L '^cpu$' --no-tests=error --output-on-failure

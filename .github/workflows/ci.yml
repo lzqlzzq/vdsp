@@ -27,13 +27,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [linux-x64, osx-arm64]
+        platform: [linux-x64, linux-arm64, osx-arm64]
         build: >-
           ${{ fromJSON(inputs.build_type == 'all' && '["release","debug"]' ||
                        inputs.build_type == 'Debug' && '["debug"]' || '["release"]') }}
         include:
           - platform: linux-x64
             runner: ubuntu-24.04
+            parallel: 4
+            gpu: ''
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
             parallel: 4
             gpu: ''
           - platform: osx-arm64
